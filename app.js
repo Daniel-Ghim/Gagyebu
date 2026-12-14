@@ -104,6 +104,7 @@ const cats = () => list('category').sort((a, b) => (a.order ?? 0) - (b.order ?? 
 const catName = (id) => get(id)?.name || '(삭제된 분류)';
 const isBillCat = (id) => get(id)?.kind === 'bill';
 const cards = () => list('card').sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+const otherPays = () => [...FIXED_PAY, ...list('paymethod').sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))];
 const payName = (id) => FIXED_PAY.find(p => p.id === id)?.name || get(id)?.name || '-';
 const merchants = () => { const cnt = {}; list('expense').forEach(e => cnt[e.merchantId] = (cnt[e.merchantId] || 0) + 1); return list('merchant').sort((a, b) => (cnt[b.id] || 0) - (cnt[a.id] || 0) || a.name.localeCompare(b.name, 'ko')); };
 const merchName = (e) => get(e.merchantId)?.name || e.merchantName || '-';
@@ -315,7 +316,7 @@ function render() {
    지출 폼 (입력 화면·수정 모달 공용)
    ========================================================= */
 function catOptions(sel) { return cats().map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>${h(c.name)}</option>`).join('') + `<option value="__new">＋ 새로 입력</option>`; }
-function payOptions(sel) { return cards().map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>💳 ${h(c.name)}</option>`).join('') + FIXED_PAY.map(p => `<option value="${p.id}" ${p.id === sel ? 'selected' : ''}>${p.name}</option>`).join(''); }
+function payOptions(sel) { return cards().map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>💳 ${h(c.name)}</option>`).join('') + otherPays().map(p => `<option value="${p.id}" ${p.id === sel ? 'selected' : ''}>${h(p.name)}</option>`).join('') + `<option value="__newpay">＋ 결제수단 추가</option>`; }
 function merchOptions(sel) { return `<option value="">구매처 선택</option>` + merchants().map(m => `<option value="${m.id}" ${m.id === sel ? 'selected' : ''}>${h(m.name)}</option>`).join('') + `<option value="__new">＋ 새 구매처</option>`; }
 function expenseFormHTML(e) {
   const kind = get(e.categoryId)?.kind; const tech = TECH_KINDS.includes(kind); const kr = kind === 'kream';
@@ -386,7 +387,13 @@ function bindExpenseForm(root) {
     $('[data-sold]', root).style.display = kr ? '' : 'none'; $('[data-sdate]', root).style.display = kr ? '' : 'none';
     $('[data-l1]', root).textContent = kr ? '정산 (예정) 금액' : '현금화 수령액';
   });
-  fPay.addEventListener('change', () => { $('[data-method]', root).style.display = get(fPay.value)?.type === 'card' ? '' : 'none'; });
+  fPay.dataset.prev = fPay.value;
+  fPay.addEventListener('change', async () => {
+    if (fPay.value === '__newpay') { const p = await newPayDialog(); fPay.innerHTML = payOptions(p ? p.id : fPay.dataset.prev); fPay.dispatchEvent(new Event('input')); }
+    fPay.dataset.prev = fPay.value;
+    $('[data-method]', root).style.display = get(fPay.value)?.type === 'card' ? '' : 'none';
+    formExtras(root); techPreview(root);
+  });
   const upd = () => { formExtras(root); techPreview(root); };
   $$('input,select', root).forEach(el => { el.addEventListener('input', upd); el.addEventListener('change', upd); });
   upd();
@@ -437,6 +444,34 @@ function techPreview(root) {
   const sd = kind === 'kream' && settle ? (v('settleDate') || nextBizDay(v('soldDate') || v('date'))) : '';
   out.innerHTML = (card?.type === 'card' ? `${auto ? '<span class="badge">자동</span> ' : ''}<b>${+rate.toFixed(2)}%</b> × ${won(base)} = <b>${(pts||0).toLocaleString('ko-KR')}P</b>` : '')
     + (settle ? `<div style="margin-top:3px">예상 손익: 정산 ${won(settle)} − 결제 ${won(amount)}${cost ? ` − 비용 ${won(cost)}` : ''} + 포인트 ${won(pts)}${evAmt ? ` + 이벤트 ${won(evAmt)}` : ''} = <b class="${settle - amount - cost + pts + evAmt >= 0 ? 'good' : 'bad'}">${won(settle - amount - cost + pts + evAmt)}</b>${sd ? ` <span class="muted">· 정산 ${fmtDate(sd)}</span>` : ''}</div>` : '');
+}
+/* 입력 중 바로 결제수단 추가: 카드(실적·혜택은 나중에 카드 탭에서) 또는 기타 결제수단(지역화폐·상품권 등) */
+function newPayDialog() {
+  return new Promise(res => {
+    let kind = 'card';
+    openModal(mhd('결제수단 추가') + `
+      <div class="seg" style="margin-bottom:12px"><button data-kind="card" class="on">💳 카드</button><button data-kind="other">기타 (지역화폐·페이머니 등)</button></div>
+      <div class="row"><label class="f grow"><span>이름</span><input name="pname" placeholder="예: 신한 Mr.Life"></label>
+        <label class="f" data-cf><span>카드사</span><input name="pissuer" placeholder="예: 신한카드"></label>
+        <label class="f" data-cf style="max-width:120px"><span>결제일 (매월)</span><input name="pday" inputmode="numeric" value="13"></label></div>
+      <p class="small sub" data-cf>실적 조건·혜택 규칙은 나중에 <b>카드</b> 탭의 [편집]에서 넣으면 돼요. 지금은 이름만 있어도 저장돼요.</p>
+      <div class="mft"><button class="btn" data-close>취소</button><button class="btn pri" data-ok>추가</button></div>`, {
+      onClose: () => res(null),
+      mount: (box) => {
+        $$('[data-kind]', box).forEach(b => b.onclick = () => { kind = b.dataset.kind; $$('[data-kind]', box).forEach(x => x.classList.toggle('on', x === b)); $$('[data-cf]', box).forEach(x => x.style.display = kind === 'card' ? '' : 'none'); $('[name=pname]', box).placeholder = kind === 'card' ? '예: 신한 Mr.Life' : '예: 서울사랑상품권'; });
+        const ok = async () => {
+          const name = $('[name=pname]', box).value.trim(); if (!name) return toast('이름을 입력하세요');
+          const it = kind === 'card'
+            ? { id: uid(), type: 'card', name, issuer: $('[name=pissuer]', box).value.trim(), payDay: num($('[name=pday]', box).value) || 13, instPerf: 'full', instReward: true, limit: 0, giftPerf: false, giftReward: false, totalCap: 0, order: cards().length, conds: [], rules: [] }
+            : { id: uid(), type: 'paymethod', name };
+          await save(it); toast(`결제수단 "${name}" 추가됨`); res(it); closeModal();
+        };
+        $('[data-ok]', box).onclick = ok;
+        $('[name=pname]', box).addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); ok(); } });
+        setTimeout(() => $('[name=pname]', box).focus(), 30);
+      }
+    });
+  });
 }
 async function newCategory() {
   const name = prompt('새 분류 이름을 입력하세요.\n(청구 대상이면 "청구_" 로 시작하게 지으면 자동으로 청구 분류가 돼요. 예: 청구_청년부)');
@@ -616,7 +651,7 @@ VIEWS.list = {
       <div class="row">
         <label class="f"><span>월</span><input type="month" data-f="month" value="${f.month || ''}"></label>
         <label class="f"><span>분류</span><select data-f="cat"><option value="">전체</option>${cats().map(c => `<option value="${c.id}" ${f.cat === c.id ? 'selected' : ''}>${h(c.name)}</option>`).join('')}</select></label>
-        <label class="f"><span>결제수단</span><select data-f="pay"><option value="">전체</option>${[...cards(), ...FIXED_PAY].map(c => `<option value="${c.id}" ${f.pay === c.id ? 'selected' : ''}>${h(c.name)}</option>`).join('')}</select></label>
+        <label class="f"><span>결제수단</span><select data-f="pay"><option value="">전체</option>${[...cards(), ...otherPays()].map(c => `<option value="${c.id}" ${f.pay === c.id ? 'selected' : ''}>${h(c.name)}</option>`).join('')}</select></label>
         <label class="f"><span>청구</span><select data-f="bill"><option value="">전체</option><option value="no" ${f.bill === 'no' ? 'selected' : ''}>미청구만</option><option value="yes" ${f.bill === 'yes' ? 'selected' : ''}>청구됨만</option></select></label>
         <label class="f"><span>영수증</span><select data-f="rc"><option value="">전체</option><option value="yes" ${f.rc === 'yes' ? 'selected' : ''}>있음</option><option value="no" ${f.rc === 'no' ? 'selected' : ''}>없음</option></select></label>
         <label class="f grow"><span>검색</span><input data-f="q" value="${h(f.q || '')}" placeholder="구매처·품목·메모"></label>
@@ -1334,7 +1369,7 @@ function eventEditor(ev) {
     <div class="row" style="margin-top:8px"><label class="f"><span>지급 예정일</span><input type="date" data-k="payoutDate" value="${d.payoutDate || ''}"></label>
       <span class="small sub">종료일 기준 빠른 입력:</span><button class="btn sm" data-pq="1">다음 달 말</button><button class="btn sm" data-pq="2">익익월 말</button><button class="btn sm" data-pq="1-15">다음 달 15일</button><button class="btn sm" data-pq="2-15">익익월 15일</button></div>
     <h3 style="margin-top:16px">대상 결제 <span class="muted small">(아무것도 안 고르면 전체)</span></h3>
-    <div class="small sub" style="margin:6px 0 4px">결제수단</div>${chips('payIds', [...cards().map(c => [c.id, c.name]), ...FIXED_PAY.map(p => [p.id, p.name])])}
+    <div class="small sub" style="margin:6px 0 4px">결제수단</div>${chips('payIds', [...cards().map(c => [c.id, c.name]), ...otherPays().map(p => [p.id, p.name])])}
     <div class="small sub" style="margin:10px 0 4px">구매처</div>${chips('merchantIds', merchants().map(m => [m.id, m.name]))}
     <div class="small sub" style="margin:10px 0 4px">업종 <span class="muted">(해외결제 이벤트면 해외 오프라인·온라인)</span></div>${chips('industries', settings().industries.map(i => [i, i]))}
     <label class="f" style="margin-top:12px"><span>메모</span><input data-k="memo" value="${h(d.memo || '')}" placeholder="예: 응모 필요, 이벤트 페이지 링크"></label>`;
@@ -1423,6 +1458,8 @@ VIEWS.settings = {
     <div class="panel"><h2>구매처 <button class="btn sm" data-addmer>＋ 추가</button></h2><div class="tablewrap" style="max-height:40vh"><table><thead><tr><th>이름</th><th>업종</th><th></th></tr></thead><tbody>
       ${list('merchant').sort((a, b) => a.name.localeCompare(b.name, 'ko')).map(m => `<tr><td><input value="${h(m.name)}" data-mname="${m.id}"></td><td><select data-mind="${m.id}">${st.industries.map(i => `<option ${i === m.industry ? 'selected' : ''}>${h(i)}</option>`).join('')}</select></td><td><button class="btn sm danger" data-mdel="${m.id}">삭제</button></td></tr>`).join('')}
     </tbody></table></div></div>
+    <div class="panel"><h2>기타 결제수단 <span class="small sub">(카드는 카드 탭에서 관리)</span></h2>
+      ${list('paymethod').length ? `<ul class="listedit">${list('paymethod').map(pm => `<li><input value="${h(pm.name)}" data-pmname="${pm.id}" style="flex:1"><button class="btn sm danger" data-pmdel="${pm.id}">삭제</button></li>`).join('')}</ul>` : '<p class="small sub">현금·계좌이체 말고 추가한 결제수단이 없어요. 입력 화면의 결제수단 목록 맨 아래 [＋ 결제수단 추가]로 넣을 수 있어요.</p>'}</div>
     <div class="panel"><h2>업종 <button class="btn sm" data-addind>＋ 추가</button></h2><div class="chips">${st.industries.map(i => `<span class="chip">${h(i)} <button class="btn link sm" data-idel="${h(i)}">✕</button></span>`).join('')}</div>
       <p class="small sub">"해외 오프라인"·"해외 온라인"은 해외 실적에, "상품권"은 상테크 계산에 쓰여요.</p></div>
     <div class="panel"><h2>공휴일 <span class="small sub">크림 정산일·카드 결제일 계산용</span></h2>
@@ -1452,6 +1489,8 @@ VIEWS.settings = {
     $$('[data-mname]', root).forEach(i => i.onchange = async () => { const m = get(i.dataset.mname); m.name = i.value.trim() || m.name; await save(m); toast('구매처 저장'); });
     $$('[data-mind]', root).forEach(i => i.onchange = async () => { const m = get(i.dataset.mind); m.industry = i.value; await save(m); toast('업종 변경'); });
     $$('[data-mdel]', root).forEach(b => b.onclick = async () => { if (!confirmBox('구매처를 삭제할까요? 이미 입력한 내역에는 이름이 그대로 남아요.')) return; await remove(b.dataset.mdel); render(); });
+    $$('[data-pmname]', root).forEach(i => i.onchange = async () => { const pm = get(i.dataset.pmname); pm.name = i.value.trim() || pm.name; await save(pm); toast('결제수단 이름 변경'); });
+    $$('[data-pmdel]', root).forEach(b => b.onclick = async () => { if (!confirmBox('결제수단을 삭제할까요? 이미 입력한 내역은 남아요.')) return; await remove(b.dataset.pmdel); render(); });
     $('[data-addind]', root).onclick = async () => { const n = prompt('새 업종 이름'); if (!n || !n.trim()) return; if (!st.industries.includes(n.trim())) st.industries.push(n.trim()); await save(st); render(); };
     $$('[data-idel]', root).forEach(b => b.onclick = async () => { const n = b.dataset.idel; if (list('merchant').some(m => m.industry === n)) return toast('이 업종을 쓰는 구매처가 있어요'); st.industries = st.industries.filter(x => x !== n); await save(st); render(); });
     $('[data-savehol]', root).onclick = async () => {
@@ -1649,7 +1688,7 @@ function reconcileDialog() {
     buildRows();
     const pays = [...new Set(rows.map(r => r.pay))];
     pays.forEach(p => { if (payMap[p] === undefined) { const al = st.payAlias[p]; const guess = cards().find(c => p.includes(c.name) || c.name.includes(p)); payMap[p] = al !== undefined ? al : guess ? guess.id : (/현금/.test(p) ? 'cash' : 'skip'); } });
-    const payOpts = (sel) => `<option value="skip" ${sel === 'skip' ? 'selected' : ''}>— 대조 안 함</option>` + [...cards().map(c => [c.id, '💳 ' + c.name]), ...FIXED_PAY.map(p => [p.id, p.name])].map(([v, t]) => `<option value="${v}" ${sel === v ? 'selected' : ''}>${h(t)}</option>`).join('');
+    const payOpts = (sel) => `<option value="skip" ${sel === 'skip' ? 'selected' : ''}>— 대조 안 함</option>` + [...cards().map(c => [c.id, '💳 ' + c.name]), ...otherPays().map(p => [p.id, p.name])].map(([v, t]) => `<option value="${v}" ${sel === v ? 'selected' : ''}>${h(t)}</option>`).join('');
     step.innerHTML = `<h3 style="margin-top:14px">1. 열 맞추기 <span class="muted small">(한 번 맞추면 같은 형식 파일은 다음부터 자동)</span></h3>
       <div class="row">${colSel('date', '날짜')}${colSel('content', '내용(가맹점)')}${colSel('amount', '금액')}${colSel('pay', '결제수단')}${colSel('type', '구분(수입/지출)')}</div>
       ${typeVals.length ? `<div class="row" style="margin-top:8px"><span class="small sub">대조할 구분:</span>${typeVals.map(v => `<label class="chip ${typeOn.has(v) ? 'on' : ''}" data-tv="${h(v)}">${h(v)}</label>`).join('')}</div>` : ''}
