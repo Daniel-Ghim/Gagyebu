@@ -122,3 +122,7 @@ tr.sel td{background:var(--accent-soft)}
   .rprint .rcap{font-size:8pt;color:#333;margin-top:1mm;max-width:100%}
   .pb{break-after:page}
 }
+input.amt.expr{background:#fffbea;border-color:#f5b400}
+button.chip{font:inherit;font-size:13px;line-height:1.4}
+.chip.catchip{padding:7px 14px;font-size:14px;font-weight:600}
+.chip.catchip.on{background:var(--accent);color:#fff;border-color:var(--accent)}
