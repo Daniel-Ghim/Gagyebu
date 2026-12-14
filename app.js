@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2026.12.15-26';
+const APP_VERSION = '2026.12.15-27';
 /* =========================================================
    정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
    ========================================================= */
@@ -1272,7 +1272,35 @@ async function fillGallery(el, rs, bill) {
 /* ---------- 공유 (폰: 카톡 등으로 바로, PC: 파일 저장) ---------- */
 const _scripts = {};
 function loadScript(src) { return _scripts[src] || (_scripts[src] = new Promise((res, rej) => { const s = document.createElement('script'); s.src = src; s.onload = () => res(); s.onerror = () => { delete _scripts[src]; rej(new Error(src + '를 불러오지 못했어요')); }; document.head.appendChild(s); })); }
+/* PC: 처음 한 번 고른 폴더(기본 위치: 문서)에 바로 저장. 폴더 권한은 이 기기 브라우저에만 저장돼요 */
+const IS_PC = matchMedia('(pointer:fine)').matches && !('ontouchstart' in window);
+const CAN_DIR = 'showDirectoryPicker' in window;
+async function getSaveDir(forcePick) {
+  let dir = forcePick ? null : await getBlob('__savedir').catch(() => null);
+  if (dir) {
+    let p = await dir.queryPermission({ mode: 'readwrite' });
+    if (p !== 'granted') p = await dir.requestPermission({ mode: 'readwrite' }).catch(() => 'denied');
+    if (p === 'granted') return dir;
+  }
+  dir = await window.showDirectoryPicker({ id: 'jeongsan-save', startIn: 'documents', mode: 'readwrite' });   // 사용자가 취소하면 오류
+  await putBlob('__savedir', dir); return dir;
+}
+async function saveToFolder(files) {
+  const dir = await getSaveDir();
+  const names = [];
+  for (const f of files) {
+    const dot = f.name.lastIndexOf('.'); const base = dot > 0 ? f.name.slice(0, dot) : f.name, ext = dot > 0 ? f.name.slice(dot) : '';
+    let name = f.name, n = 2;
+    while (true) { try { await dir.getFileHandle(name); name = `${base} (${n++})${ext}`; } catch { break; } }   // 같은 이름이 있으면 (2), (3)…
+    const fh = await dir.getFileHandle(name, { create: true }); const w = await fh.createWritable(); await w.write(f); await w.close(); names.push(name);
+  }
+  toast(`"${dir.name}" 폴더에 저장: ${names.join(', ')}`);
+}
 async function shareFiles(files, title) {
+  if (IS_PC) {
+    if (CAN_DIR) { try { await saveToFolder(files); return; } catch (e) { if (e.name === 'AbortError') return; toast('폴더에 저장하지 못해서 다운로드 폴더로 받았어요'); } }
+    files.forEach(f => download(f.name, f)); if (!CAN_DIR) toast('다운로드 폴더에 저장했어요 (폴더 지정 저장은 크롬·엣지에서 돼요)'); return;
+  }
   if (navigator.canShare && navigator.canShare({ files })) {
     try { await navigator.share({ files, title }); return; }
     catch (e) {
@@ -1284,6 +1312,7 @@ async function shareFiles(files, title) {
 }
 const safeName = (t) => String(t).replace(/[^\p{L}\p{N} _.-]/gu, '').trim() || '청구서';
 async function shareBill(b) {
+  if (IS_PC && CAN_DIR) { try { await getSaveDir(); } catch (e) { if (e.name === 'AbortError') return; } }
   toast('이미지 만드는 중…');
   await loadScript('html2canvas.min.js');
   const wrap = document.createElement('div'); wrap.style.cssText = 'position:fixed;left:-10000px;top:0;width:794px;background:#fff';
@@ -1295,6 +1324,7 @@ async function shareBill(b) {
   } finally { wrap.remove(); }
 }
 async function shareReceipts(rs) {
+  if (IS_PC && CAN_DIR) { try { await getSaveDir(); } catch (e) { if (e.name === 'AbortError') return; } }
   const files = []; for (const r of rs) { const b = await getBlob(r.id); if (b) files.push(new File([b], r.name || ('영수증_' + r.id.slice(0, 6)), { type: r.mime || b.type })); }
   if (!files.length) return toast('이 기기에 영수증 파일이 없어요. 동기화를 먼저 해 주세요.');
   await shareFiles(files, '영수증');
@@ -1444,7 +1474,7 @@ function billDetailHTML(b) {
   return `<div class="toolbar"><button class="btn" data-back>← 청구서 목록</button><h1 style="margin:0 0 0 6px">${h(b.title)}</h1><span class="badge ${cl}">${st}</span></div>
   ${diffs.length ? `<div class="hint" style="border-color:var(--warn);background:var(--warn-soft)">청구서를 만든 뒤 금액이 바뀐 건이 있어요. 청구서에는 <b>발행 당시 금액</b>이 유지되고 있어요.<br>${diffs.map(x => `${fmtDate(x.e.date)} ${h(merchName(x.e))}: 발행 당시 ${won(x.snap)} → 현재 ${won(x.e.amount)}`).join('<br>')}<div style="margin-top:6px"><button class="btn sm" data-resnap>현재 금액으로 청구서 갱신</button></div></div>` : ''}
   <div class="kpis"><div class="kpi"><div class="l">청구액</div><div class="v">${won(t)}</div></div><div class="kpi"><div class="l">받은 금액</div><div class="v good">${won(p)}</div></div><div class="kpi"><div class="l">남은 금액</div><div class="v ${t - p > 0 ? 'bad' : ''}">${won(t - p)}</div></div></div>
-  <div class="panel"><div class="toolbar"><button class="btn pri" data-print>🖨 청구서 인쇄</button><button class="btn" data-sharebill>📤 이미지로 공유</button><button class="btn" data-gallery>📎 영수증 모아보기 (${rcount})</button><button class="btn" data-items>항목 추가/빼기</button><button class="btn" data-meta>받는 분·메모 수정</button><button class="btn danger" data-delbill>청구서 삭제</button></div>
+  <div class="panel"><div class="toolbar"><button class="btn pri" data-print>🖨 청구서 인쇄</button><button class="btn" data-sharebill>${IS_PC ? '💾 이미지로 저장' : '📤 이미지로 공유'}</button><button class="btn" data-gallery>📎 영수증 모아보기 (${rcount})</button><button class="btn" data-items>항목 추가/빼기</button><button class="btn" data-meta>받는 분·메모 수정</button><button class="btn danger" data-delbill>청구서 삭제</button></div>
   <div class="row" style="margin-bottom:12px">
     <label class="f"><span>입금일</span><input type="date" name="pdate" value="${today()}"></label><label class="f"><span>받은 금액</span><input class="amt" name="pamt" inputmode="numeric" value="${fmtInt(Math.max(0, t - p))}"></label>
     <label class="f grow"><span>메모</span><input name="pmemo" placeholder="예: 계좌이체, 현금"></label><button class="btn pri" data-pay>입금 기록</button></div>
@@ -2027,6 +2057,7 @@ VIEWS.settings = {
       <label class="f"><span>구글 OAuth 클라이언트 ID <span class="muted small">(설치 안내서 3단계에서 발급)</span></span><input data-cid value="${h(localStorage.getItem('gg_clientid') || '')}" placeholder="xxxxxxxx.apps.googleusercontent.com"></label>
       <div class="row" style="margin-top:10px"><button class="btn pri" data-sync>🔄 지금 동기화</button><span class="sub small" id="syncmsg"></span></div>
       <p class="small sub">켤 때·앱으로 돌아올 때·저장 5초 뒤·인터넷이 다시 연결될 때 <b>자동으로 동기화</b>돼요. 매번 드라이브 내용을 받아 합친 뒤 올리고, 같은 기록을 양쪽에서 고쳤다면 더 나중에 고친 쪽이 남아요. 구글 로그인은 1시간마다 확인이 필요해서, 가끔 화면 위에 [눌러서 동기화] 버튼이 떠요.</p>${localStorage.getItem('gg_syncerr') ? `<p class="small bad">마지막 오류: ${h(localStorage.getItem('gg_syncerr'))}</p>` : ''}</div>
+    ${IS_PC ? `<div class="panel"><h2>PC 저장 폴더 <span class="small sub">(청구서·영수증 이미지)</span></h2>${CAN_DIR ? `<div class="row"><span>현재 폴더: <b data-savedir>확인 중…</b></span><button class="btn sm" data-pickdir>폴더 고르기·바꾸기</button></div><p class="small sub">처음 한 번 폴더를 고르면(창이 <b>문서</b> 폴더에서 열려요) 그다음부터는 [이미지로 저장]을 누를 때 그 폴더에 바로 저장돼요. 브라우저를 새로 켠 뒤 처음 저장할 때 "편집 허용" 확인이 한 번 뜰 수 있어요.</p>` : '<p class="small sub">이 브라우저는 폴더 지정 저장을 지원하지 않아 다운로드 폴더에 저장돼요. 크롬이나 엣지에서 쓰면 원하는 폴더(문서 등)에 바로 저장할 수 있어요.</p>'}</div>` : ''}
     <div class="panel"><h2>내보내기·백업</h2><div class="toolbar"><button class="btn" data-csv="expense">지출 CSV (엑셀)</button><button class="btn" data-csv="income">수입 CSV</button><button class="btn" data-csv="bill">청구서 CSV</button><button class="btn" data-csv="event">이벤트 CSV</button>
       <button class="btn" data-backup>전체 백업 파일 저장 (영수증 포함)</button><label class="btn">백업 불러오기<input type="file" accept=".json" data-restore hidden></label></div>
       <p class="small sub">CSV는 엑셀에서 바로 열려요. 백업 불러오기는 현재 데이터와 합쳐져요(같은 항목은 더 최근 것으로).</p></div>`;
@@ -2064,6 +2095,8 @@ VIEWS.settings = {
     $('[data-sync]', root).onclick = () => { localStorage.setItem('gg_clientid', $('[data-cid]', root).value.trim()); runSync({ interactive: true }); };
     $$('[data-csv]', root).forEach(b => b.onclick = () => exportCSV(b.dataset.csv));
     $('[data-backup]', root).onclick = exportBackup;
+    const sd = $('[data-savedir]', root); if (sd) getBlob('__savedir').then(d => sd.textContent = d ? d.name : '아직 안 고름').catch(() => sd.textContent = '아직 안 고름');
+    const pd = $('[data-pickdir]', root); if (pd) pd.onclick = async () => { try { const d = await getSaveDir(true); toast(`저장 폴더: ${d.name}`); render(); } catch (e) { if (e.name !== 'AbortError') toast('폴더를 고르지 못했어요: ' + e.message); } };
     $('[data-restore]', root).onchange = (e) => importBackup(e.target.files[0]);
   }
 };
