@@ -1,0 +1,1113 @@
+'use strict';
+/* =========================================================
+   정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
+   ========================================================= */
+
+/* ---------- 기본 유틸 ---------- */
+const $ = (s, r = document) => r.querySelector(s);
+const $$ = (s, r = document) => [...r.querySelectorAll(s)];
+const h = (s) => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+const uid = () => (crypto.randomUUID ? crypto.randomUUID() : Date.now().toString(36) + Math.random().toString(36).slice(2, 10));
+const won = (n) => (n < 0 ? '-' : '') + Math.abs(Math.round(n || 0)).toLocaleString('ko-KR') + '원';
+const num = (v) => { const s = String(v ?? '').replace(/[^\d.-]/g, ''); const n = parseFloat(s); return isNaN(n) ? 0 : n; };
+const fmtInt = (n) => (n ? Math.round(n).toLocaleString('ko-KR') : '');
+const today = () => { const d = new Date(); d.setMinutes(d.getMinutes() - d.getTimezoneOffset()); return d.toISOString().slice(0, 10); };
+const ym = (d) => (d || '').slice(0, 7);
+const thisMonth = () => ym(today());
+const addMonth = (m, k) => { let [y, mo] = m.split('-').map(Number); mo += k; while (mo < 1) { mo += 12; y--; } while (mo > 12) { mo -= 12; y++; } return `${y}-${String(mo).padStart(2, '0')}`; };
+const prevMonth = (m) => addMonth(m, -1);
+const monthLabel = (m) => { const [y, mo] = m.split('-'); return `${y}년 ${Number(mo)}월`; };
+const monthsBetween = (a, b) => { const out = []; let m = a; let guard = 0; while (m <= b && guard++ < 240) { out.push(m); m = addMonth(m, 1); } return out; };
+const fmtDate = (d) => d ? d.slice(2).replace(/-/g, '.') : '';
+
+const METHODS = ['일반', '네이버페이', '카카오페이', '페이코'];
+const FIXED_PAY = [{ id: 'cash', name: '현금' }, { id: 'transfer', name: '계좌이체' }];
+const OVERSEAS = ['해외 오프라인', '해외 온라인'];
+const GIFT_INDUSTRY = '상품권';
+
+/* ---------- 저장소 (IndexedDB) ---------- */
+let idb;
+const S = { items: new Map(), view: 'input', sel: new Set(), f: {}, billId: null, entryMode: 'expense', cardMonth: thisMonth(), sumMonth: thisMonth(), stMonth: thisMonth(), billFilter: 'open' };
+
+function openDB() {
+  return new Promise((res, rej) => {
+    const r = indexedDB.open('jeongsan-gagyebu', 1);
+    r.onupgradeneeded = () => { const d = r.result; d.createObjectStore('items', { keyPath: 'id' }); d.createObjectStore('blobs'); };
+    r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error);
+  });
+}
+function tx(store, mode, fn) {
+  return new Promise((res, rej) => { const t = idb.transaction(store, mode); const st = t.objectStore(store); const out = fn(st); t.oncomplete = () => res(out instanceof IDBRequest ? out.result : out); t.onerror = () => rej(t.error); });
+}
+async function loadAll() { const all = await tx('items', 'readonly', st => st.getAll()); S.items = new Map(all.map(i => [i.id, i])); }
+async function save(item, keepTime) { if (!keepTime) item.updatedAt = Date.now(); if (!item.createdAt) item.createdAt = Date.now(); S.items.set(item.id, item); await tx('items', 'readwrite', st => st.put(item)); markDirty(); return item; }
+async function saveMany(items) { const now = Date.now(); await tx('items', 'readwrite', st => { items.forEach(i => { i.updatedAt = now; if (!i.createdAt) i.createdAt = now; S.items.set(i.id, i); st.put(i); }); }); markDirty(); }
+async function remove(id) { const it = S.items.get(id); if (!it) return; it.deleted = true; await save(it); }
+async function putBlob(id, blob) { await tx('blobs', 'readwrite', st => st.put(blob, id)); }
+async function getBlob(id) { return tx('blobs', 'readonly', st => st.get(id)); }
+async function delBlob(id) { await tx('blobs', 'readwrite', st => st.delete(id)); }
+function markDirty() { localStorage.setItem('gg_dirty', '1'); updateSyncLabel(); }
+
+const list = (type) => [...S.items.values()].filter(i => i.type === type && !i.deleted);
+const get = (id) => { const i = S.items.get(id); return i && !i.deleted ? i : null; };
+const settings = () => S.items.get('settings');
+
+/* ---------- 초기 데이터 ---------- */
+async function seed() {
+  if (S.items.get('settings')) return;
+  const st = {
+    id: 'settings', type: 'settings', ownerName: '', ownerPhone: '', bank: '', account: '', holder: '', billNote: '확인 후 아래 계좌로 입금 부탁드립니다. 감사합니다.',
+    industries: ['일반', '마트/식료품', '온라인쇼핑', '생활용품', '사무용품', '편의점', '카페', '빵집', '음식점', '배달', '주유', '교통', '통신', '의료/약국', '상품권', '해외 오프라인', '해외 온라인', '기타']
+  };
+  // 기본 항목은 고정 ID + 아주 오래된 수정시각: 여러 기기에서 처음 켜도 중복되지 않고, 사용자가 고친 값이 항상 이김
+  const cats = [['cat_sangtech', '상테크', 'sangtech', ''], ['cat_life', '내 생활', 'life', ''], ['cat_mom', '청구_엄마', 'bill', '어머니'], ['cat_dad', '청구_아빠', 'bill', '아버지'], ['cat_kim', '청구_김윤정', 'bill', '김윤정 전도사님'], ['cat_church', '청구_교회', 'bill', '교회']]
+    .map(([id, name, kind, recipient], i) => ({ id, type: 'category', name, kind, recipient, order: i }));
+  const ms = [['G마켓', '온라인쇼핑'], ['쿠팡', '온라인쇼핑'], ['네이버쇼핑', '온라인쇼핑'], ['이마트', '마트/식료품'], ['홈플러스', '마트/식료품'], ['다이소', '생활용품'], ['스타벅스', '카페'], ['파리바게뜨', '빵집'], ['GS25', '편의점'], ['CU', '편의점'], ['배달의민족', '배달'], ['쿠팡이츠', '배달']]
+    .map(([name, industry], i) => ({ id: 'mer_seed_' + i, type: 'merchant', name, industry }));
+  const all = [st, ...cats, ...ms]; all.forEach(i => { i.updatedAt = 1; i.createdAt = 1; });
+  await tx('items', 'readwrite', s => all.forEach(i => { S.items.set(i.id, i); s.put(i); }));
+  localStorage.removeItem('gg_dirty');
+}
+
+/* ---------- 조회 도우미 ---------- */
+const cats = () => list('category').sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+const catName = (id) => get(id)?.name || '(삭제된 분류)';
+const isBillCat = (id) => get(id)?.kind === 'bill';
+const cards = () => list('card').sort((a, b) => (a.order ?? 0) - (b.order ?? 0));
+const payName = (id) => FIXED_PAY.find(p => p.id === id)?.name || get(id)?.name || '-';
+const merchants = () => { const cnt = {}; list('expense').forEach(e => cnt[e.merchantId] = (cnt[e.merchantId] || 0) + 1); return list('merchant').sort((a, b) => (cnt[b.id] || 0) - (cnt[a.id] || 0) || a.name.localeCompare(b.name, 'ko')); };
+const merchName = (e) => get(e.merchantId)?.name || e.merchantName || '-';
+const industryOf = (e) => get(e.merchantId)?.industry || e.industry || '기타';
+const isGift = (e) => get(e.categoryId)?.kind === 'sangtech' || industryOf(e) === GIFT_INDUSTRY;
+const expenses = () => list('expense').sort((a, b) => b.date.localeCompare(a.date) || (b.createdAt - a.createdAt));
+const bills = () => list('bill').sort((a, b) => (b.issued || '').localeCompare(a.issued || '') || b.createdAt - a.createdAt);
+function billMap() { const m = new Map(); bills().forEach(b => b.expenseIds.forEach(id => m.set(id, b))); return m; }
+function receiptMap() { const m = new Map(); list('receipt').forEach(r => r.expenseIds.forEach(id => { if (!m.has(id)) m.set(id, []); m.get(id).push(r); })); return m; }
+const billTotal = (b) => b.expenseIds.reduce((s, id) => s + (get(id)?.amount || 0), 0);
+const billPaid = (b) => (b.payments || []).reduce((s, p) => s + num(p.amount), 0);
+function billStatus(b) { const t = billTotal(b), p = billPaid(b); if (p <= 0) return ['미수', 'bad']; if (p < t) return ['일부 받음', 'warn']; return ['완료', 'good']; }
+
+/* =========================================================
+   카드 혜택 엔진
+   ========================================================= */
+function cardExpenses(cardId, month) { return list('expense').filter(e => e.payId === cardId && ym(e.date) === month).sort((a, b) => a.date.localeCompare(b.date) || a.createdAt - b.createdAt); }
+function perf(card, month, scope) {
+  let s = 0;
+  cardExpenses(card.id, month).forEach(e => {
+    if (isGift(e) && !card.giftPerf) return;
+    const ov = OVERSEAS.includes(industryOf(e));
+    if (scope === 'overseas' && !ov) return; if (scope === 'domestic' && ov) return;
+    s += e.amount;
+  });
+  list('adjust').filter(a => a.cardId === card.id && a.month === month).forEach(a => {
+    if (scope === 'all' || a.scope === scope) s += num(a.amount);
+  });
+  return s;
+}
+const condMet = (card, cond, month) => perf(card, prevMonth(month), cond.scope) >= num(cond.amount);
+function ruleMatch(card, rule, ctx) {
+  if (ctx.gift && !card.giftReward) return false;
+  if (num(rule.minPerTx) && ctx.amount < num(rule.minPerTx)) return false;
+  const v = rule.targetValues || [];
+  switch (rule.targetKind) {
+    case 'method': return v.includes(ctx.method);
+    case 'industry': return v.includes(ctx.industry);
+    case 'merchant': return v.includes(ctx.merchantId);
+    default: return true;
+  }
+}
+const rawBenefit = (rule, amount) => rule.benefitType === 'fixed' ? num(rule.value) : Math.floor(amount * num(rule.value) / 100);
+function eligibleRules(card, month) {
+  return (card.rules || []).filter(r => { if (!r.requireCond) return true; const c = (card.conds || []).find(c => c.id === r.requireCond); return !c || condMet(card, c, month); });
+}
+/* 한 건의 혜택을 계산 (state의 한도 사용량을 반영해 갱신) */
+function applyTx(card, rules, state, ctx, commit) {
+  const capLeft = (r) => num(r.cap) ? Math.max(0, num(r.cap) - (state.used[r.id] || 0)) : Infinity;
+  const app = rules.filter(r => ruleMatch(card, r, ctx)).map(r => ({ r, b: Math.min(rawBenefit(r, ctx.amount), capLeft(r)) }));
+  const stack = app.filter(a => a.r.stack !== false);
+  const solo = app.filter(a => a.r.stack === false).sort((x, y) => y.b - x.b)[0];
+  let parts = [...stack]; if (solo) parts.push(solo);
+  let total = parts.reduce((s, a) => s + a.b, 0);
+  if (num(card.totalCap)) { const left = Math.max(0, num(card.totalCap) - state.total); if (total > left) { const k = total ? left / total : 0; parts = parts.map(a => ({ ...a, b: Math.floor(a.b * k) })); total = parts.reduce((s, a) => s + a.b, 0); } }
+  if (commit) { parts.forEach(a => state.used[a.r.id] = (state.used[a.r.id] || 0) + a.b); state.total += total; }
+  return { total, parts };
+}
+function cardMonthCalc(card, month) {
+  const rules = eligibleRules(card, month);
+  const state = { used: {}, total: 0 }; const per = new Map();
+  cardExpenses(card.id, month).forEach(e => {
+    if (e.amount <= 0) return;
+    const r = applyTx(card, rules, state, { amount: e.amount, method: e.method || '일반', industry: industryOf(e), merchantId: e.merchantId, gift: isGift(e) }, true);
+    per.set(e.id, r.total);
+  });
+  return { rules, state, per };
+}
+let _benefitCache = null;
+function benefitOf(e) {
+  if (!_benefitCache) _benefitCache = new Map();
+  const card = get(e.payId); if (!card || card.type !== 'card') return 0;
+  const key = card.id + '|' + ym(e.date);
+  if (!_benefitCache.has(key)) _benefitCache.set(key, cardMonthCalc(card, ym(e.date)).per);
+  return _benefitCache.get(key).get(e.id) || 0;
+}
+function remainText(rule, used) {
+  if (!num(rule.cap)) return '한도 없음';
+  const left = Math.max(0, num(rule.cap) - used);
+  if (left <= 0) return '<span class="bad">이번 달 한도 소진</span>';
+  if (rule.benefitType === 'fixed') return `혜택 ${won(left)} 남음`;
+  const pay = Math.ceil(left / (num(rule.value) / 100));
+  return `<b>${won(pay)}</b> 더 결제하면 한도 소진 <span class="muted">(혜택 ${won(left)} 남음)</span>`;
+}
+function ruleDesc(card, r) {
+  const t = { all: '전체', method: '결제방식', industry: '업종', merchant: '구매처' }[r.targetKind || 'all'];
+  const vals = r.targetKind === 'merchant' ? (r.targetValues || []).map(id => get(id)?.name || '?') : (r.targetValues || []);
+  const b = r.benefitType === 'fixed' ? `${won(r.value)} 할인` : `${r.value}% ${r.benefitType === 'discountPct' ? '할인' : '적립'}`;
+  const cond = r.requireCond ? (card.conds || []).find(c => c.id === r.requireCond) : null;
+  return `${t}${vals.length ? ': ' + vals.join(', ') : ''} · ${b}${num(r.minPerTx) ? ` · 건당 ${won(r.minPerTx)} 이상` : ''}${cond ? ` · 조건: ${cond.name || won(cond.amount)}` : ''}${r.stack === false ? ' · 중복불가' : ''}`;
+}
+
+/* =========================================================
+   UI 공통
+   ========================================================= */
+function toast(msg) { const t = $('.toast'); t.textContent = msg; t.classList.add('show'); clearTimeout(t._t); t._t = setTimeout(() => t.classList.remove('show'), 2200); }
+const modalStack = [];
+function openModal(html, { wide = false, mount, onClose } = {}) {
+  const back = document.createElement('div'); back.className = 'back';
+  back.innerHTML = `<div class="box ${wide ? 'wide' : ''}">${html}</div>`;
+  $('#modal-root').appendChild(back);
+  modalStack.push({ back, onClose });
+  back.addEventListener('mousedown', (e) => { if (e.target === back) closeModal(); });
+  const box = $('.box', back);
+  if (mount) mount(box);
+  return box;
+}
+function closeModal() { const l = modalStack.pop(); if (!l) return; l.back.remove(); if (l.onClose) l.onClose(); }
+const mhd = (t) => `<div class="mhd"><h2>${t}</h2><button class="btn link" data-close>닫기 ✕</button></div>`;
+document.addEventListener('click', e => { if (e.target.closest('[data-close]')) closeModal(); });
+function bindAmount(root) { $$('input.amt', root).forEach(inp => { inp.addEventListener('input', () => { const neg = inp.value.trim().startsWith('-'); const v = inp.value.replace(/[^\d]/g, ''); inp.value = v ? (neg ? '-' : '') + Number(v).toLocaleString('ko-KR') : (neg ? '-' : ''); }); }); }
+function confirmBox(msg) { return window.confirm(msg); }
+
+const NAV = [['input', '✏️', '입력'], ['list', '📋', '내역'], ['bills', '🧾', '청구'], ['cards', '💳', '카드'], ['sangtech', '🎫', '상테크'], ['summary', '📊', '요약'], ['settings', '⚙️', '설정']];
+function renderNav() {
+  $('nav.side').innerHTML = `<div class="brand">정산 가계부</div>` + NAV.map(([k, ic, t]) => `<button data-nav="${k}" class="${S.view === k ? 'on' : ''}"><span>${ic}</span><span>${t}</span></button>`).join('') + `<div class="spacer"></div><div class="sync" id="synclabel"></div>`;
+  updateSyncLabel();
+}
+function updateSyncLabel() {
+  const el = $('#synclabel'); if (!el) return;
+  const last = localStorage.getItem('gg_lastsync');
+  el.innerHTML = (localStorage.getItem('gg_dirty') ? '● 동기화 안 된 변경 있음<br>' : '') + (last ? '마지막 동기화<br>' + new Date(+last).toLocaleString('ko-KR') : '아직 동기화 안 함');
+}
+document.addEventListener('click', e => { const b = e.target.closest('[data-nav]'); if (b) go(b.dataset.nav); });
+function go(view) { S.view = view; S.sel.clear(); if (view !== 'bills') S.billId = null; render(); window.scrollTo(0, 0); }
+function render() {
+  _benefitCache = null;
+  renderNav();
+  const v = VIEWS[S.view]; const main = $('main');
+  main.innerHTML = v.html();
+  bindAmount(main);
+  v.mount && v.mount(main);
+}
+
+/* =========================================================
+   지출 폼 (입력 화면·수정 모달 공용)
+   ========================================================= */
+function catOptions(sel) { return cats().map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>${h(c.name)}</option>`).join('') + `<option value="__new">＋ 새로 입력</option>`; }
+function payOptions(sel) { return cards().map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>💳 ${h(c.name)}</option>`).join('') + FIXED_PAY.map(p => `<option value="${p.id}" ${p.id === sel ? 'selected' : ''}>${p.name}</option>`).join(''); }
+function merchOptions(sel) { return `<option value="">구매처 선택</option>` + merchants().map(m => `<option value="${m.id}" ${m.id === sel ? 'selected' : ''}>${h(m.name)}</option>`).join('') + `<option value="__new">＋ 새 구매처</option>`; }
+function expenseFormHTML(e) {
+  const sang = get(e.categoryId)?.kind === 'sangtech';
+  const isCard = get(e.payId)?.type === 'card';
+  return `
+  <div class="row">
+    <label class="f" style="max-width:170px"><span>1. 구매일자</span><input type="date" name="date" value="${e.date || today()}" required></label>
+    <label class="f grow"><span>2. 분류</span><select name="categoryId">${catOptions(e.categoryId)}</select></label>
+    <label class="f grow"><span>결제수단</span><select name="payId">${payOptions(e.payId)}</select></label>
+    <label class="f" style="max-width:150px;${isCard ? '' : 'display:none'}" data-method><span>결제방식</span><select name="method">${METHODS.map(m => `<option ${m === (e.method || '일반') ? 'selected' : ''}>${m}</option>`).join('')}</select></label>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <label class="f grow"><span>3. 구매처</span><select name="merchantId">${merchOptions(e.merchantId)}</select></label>
+    <label class="f grow"><span>4. 품목</span><input name="item" value="${h(e.item || '')}" placeholder=""></label>
+    <label class="f" style="max-width:190px"><span>5. 금액 <span class="muted small">(취소는 -)</span></span><input class="amt" name="amount" inputmode="numeric" value="${e.amount ? (e.amount < 0 ? '-' : '') + fmtInt(Math.abs(e.amount)) : ''}" required></label>
+  </div>
+  <div class="row" style="margin-top:10px">
+    <label class="f grow"><span>메모</span><input name="memo" value="${h(e.memo || '')}" placeholder="예: 성탄절 행사용"></label>
+  </div>
+  <div class="row" data-sang style="margin-top:10px;${sang ? '' : 'display:none'}">
+    <label class="f grow"><span>상테크: 현금화 수령액</span><input class="amt" name="cashout" inputmode="numeric" value="${fmtInt(e.cashout)}" placeholder="실제로 받은 돈"></label>
+    <label class="f grow"><span>상테크: 기타 비용</span><input class="amt" name="extraCost" inputmode="numeric" value="${fmtInt(e.extraCost)}" placeholder="수수료·배송비 등"></label>
+  </div>`;
+}
+function bindExpenseForm(root) {
+  const fCat = $('[name=categoryId]', root), fPay = $('[name=payId]', root), fMer = $('[name=merchantId]', root);
+  fCat.dataset.prev = fCat.value; fMer.dataset.prev = fMer.value;
+  fCat.addEventListener('change', async () => {
+    if (fCat.value === '__new') { const c = await newCategory(); if (c) { fCat.innerHTML = catOptions(c.id); } else fCat.value = fCat.dataset.prev; }
+    fCat.dataset.prev = fCat.value;
+    $('[data-sang]', root).style.display = get(fCat.value)?.kind === 'sangtech' ? '' : 'none';
+  });
+  fPay.addEventListener('change', () => { $('[data-method]', root).style.display = get(fPay.value)?.type === 'card' ? '' : 'none'; });
+  fMer.addEventListener('change', async () => {
+    if (fMer.value === '__new') { const m = await newMerchantDialog(); fMer.innerHTML = merchOptions(m ? m.id : fMer.dataset.prev); }
+    fMer.dataset.prev = fMer.value;
+  });
+}
+function readExpenseForm(root, base = {}) {
+  const v = (n) => $(`[name=${n}]`, root)?.value ?? '';
+  const amount = num(v('amount'));
+  if (!v('date')) throw new Error('구매일자를 입력하세요.');
+  if (!get(v('categoryId'))) throw new Error('분류를 고르세요.');
+  if (!amount) throw new Error('금액을 입력하세요.');
+  const m = get(v('merchantId'));
+  return Object.assign(base, {
+    type: 'expense', id: base.id || uid(), date: v('date'), categoryId: v('categoryId'), payId: v('payId'),
+    method: get(v('payId'))?.type === 'card' ? v('method') : '', merchantId: m ? m.id : '', merchantName: m ? m.name : '',
+    item: v('item').trim(), amount, memo: v('memo').trim(), cashout: num(v('cashout')), extraCost: num(v('extraCost'))
+  });
+}
+async function newCategory() {
+  const name = prompt('새 분류 이름을 입력하세요.\n(청구 대상이면 "청구_" 로 시작하게 지으면 자동으로 청구 분류가 돼요. 예: 청구_청년부)');
+  if (!name || !name.trim()) return null;
+  const n = name.trim(); const bill = n.startsWith('청구_');
+  const c = { id: uid(), type: 'category', name: n, kind: bill ? 'bill' : 'other', recipient: bill ? n.replace('청구_', '') : '', order: cats().length };
+  await save(c); toast(`분류 "${n}" 추가됨`); return c;
+}
+function newMerchantDialog(prefill = '') {
+  return new Promise(res => {
+    const inds = settings().industries;
+    openModal(mhd('새 구매처') + `
+      <div class="row"><label class="f grow"><span>구매처 이름</span><input name="mname" value="${h(prefill)}" autofocus></label>
+      <label class="f grow"><span>업종 <span class="muted small">(카드 혜택 계산에 쓰여요)</span></span><select name="mind">${inds.map(i => `<option>${h(i)}</option>`).join('')}</select></label></div>
+      <div class="mft"><button class="btn" data-close>취소</button><button class="btn pri" data-ok>추가</button></div>`, {
+      onClose: () => res(null),
+      mount: (box) => {
+        const done = (v) => { res(v); closeModal(); };
+        const ok = async () => {
+          const name = $('[name=mname]', box).value.trim(); if (!name) return toast('이름을 입력하세요');
+          const dup = list('merchant').find(m => m.name === name); if (dup) return done(dup);
+          const m = { id: uid(), type: 'merchant', name, industry: $('[name=mind]', box).value }; await save(m); done(m);
+        };
+        $('[data-ok]', box).onclick = ok;
+        $('[name=mname]', box).addEventListener('keydown', e => { if (e.key === 'Enter') ok(); });
+        setTimeout(() => $('[name=mname]', box).focus(), 30);
+      }
+    });
+  });
+}
+
+/* =========================================================
+   화면들
+   ========================================================= */
+const VIEWS = {};
+
+/* ---------- 1. 입력 ---------- */
+VIEWS.input = {
+  html() {
+    const last = JSON.parse(localStorage.getItem('gg_lastentry') || '{}');
+    const base = { date: last.date || today(), categoryId: get(last.categoryId) ? last.categoryId : cats()[0]?.id, payId: last.payId || cards()[0]?.id || 'cash', method: '일반' };
+    const recent = S.entryMode === 'expense' ? expenses().slice(0, 12) : list('income').sort((a, b) => b.date.localeCompare(a.date)).slice(0, 12);
+    return `<h1>입력</h1>
+    <div class="panel">
+      <div class="toolbar"><div class="seg"><button data-mode="expense" class="${S.entryMode === 'expense' ? 'on' : ''}">지출</button><button data-mode="income" class="${S.entryMode === 'income' ? 'on' : ''}">수입 (내 생활)</button></div>
+      <span class="sub small">Enter로 저장 · 저장 후 날짜·분류·결제수단은 그대로 유지돼요</span></div>
+      <form id="entry">${S.entryMode === 'expense' ? expenseFormHTML(base) : incomeFormHTML({ date: last.date || today() })}
+        <div class="row" style="margin-top:14px;justify-content:flex-end"><button class="btn pri" type="submit" style="min-width:140px">저장</button></div>
+      </form>
+    </div>
+    <div class="panel"><h2>최근 입력</h2>${S.entryMode === 'expense' ? expenseTable(recent, { compact: true }) : incomeTable(recent)}</div>`;
+  },
+  mount(root) {
+    $$('[data-mode]', root).forEach(b => b.onclick = () => { S.entryMode = b.dataset.mode; render(); });
+    const form = $('#entry', root);
+    if (S.entryMode === 'expense') bindExpenseForm(form);
+    form.addEventListener('submit', async (ev) => {
+      ev.preventDefault();
+      try {
+        if (S.entryMode === 'expense') {
+          const e = readExpenseForm(form); await save(e);
+          localStorage.setItem('gg_lastentry', JSON.stringify({ date: e.date, categoryId: e.categoryId, payId: e.payId }));
+          toast(`저장: ${merchName(e)} ${won(e.amount)}`);
+        } else {
+          const i = readIncomeForm(form); await save(i);
+          localStorage.setItem('gg_lastentry', JSON.stringify({ ...JSON.parse(localStorage.getItem('gg_lastentry') || '{}'), date: i.date }));
+          toast(`수입 저장: ${won(i.amount)}`);
+        }
+        render(); setTimeout(() => $('#entry [name=merchantId], #entry [name=source]')?.focus(), 10);
+      } catch (err) { toast(err.message); }
+    });
+    bindRowActions(root);
+  }
+};
+function incomeFormHTML(i) {
+  return `<div class="row">
+    <label class="f" style="max-width:170px"><span>날짜</span><input type="date" name="date" value="${i.date || today()}"></label>
+    <label class="f grow"><span>내용 (수입처)</span><input name="source" value="${h(i.source || '')}" placeholder="예: 월급, 강의료"></label>
+    <label class="f" style="max-width:190px"><span>금액</span><input class="amt" name="amount" inputmode="numeric" value="${fmtInt(i.amount)}"></label>
+  </div><div class="row" style="margin-top:10px"><label class="f grow"><span>메모</span><input name="memo" value="${h(i.memo || '')}"></label></div>`;
+}
+function readIncomeForm(root, base = {}) {
+  const v = (n) => $(`[name=${n}]`, root).value;
+  if (!num(v('amount'))) throw new Error('금액을 입력하세요.');
+  return Object.assign(base, { type: 'income', id: base.id || uid(), date: v('date') || today(), source: v('source').trim(), amount: num(v('amount')), memo: v('memo').trim() });
+}
+
+/* ---------- 지출 표 ---------- */
+function expenseTable(rows, { compact = false, selectable = false } = {}) {
+  if (!rows.length) return `<div class="empty">내역이 없어요</div>`;
+  const bm = billMap(), rm = receiptMap();
+  return `<div class="tablewrap"><table><thead><tr>${selectable ? `<th style="width:30px"><input type="checkbox" data-selall></th>` : ''}<th>날짜</th><th>분류</th><th class="hide-m">결제수단</th><th>구매처</th><th class="hide-m">품목</th><th class="n">금액</th><th>영수증</th><th>청구</th><th></th></tr></thead><tbody>
+  ${rows.map(e => {
+    const b = bm.get(e.id), rc = rm.get(e.id) || [];
+    const billCell = isBillCat(e.categoryId) ? (b ? `<span class="badge acc" title="${h(b.title)}">청구됨</span>` : `<span class="badge warn">미청구</span>`) : '<span class="muted">-</span>';
+    return `<tr data-id="${e.id}" class="${S.sel.has(e.id) ? 'sel' : ''}">${selectable ? `<td><input type="checkbox" data-sel="${e.id}" ${S.sel.has(e.id) ? 'checked' : ''}></td>` : ''}
+    <td>${fmtDate(e.date)}</td><td>${h(catName(e.categoryId))}</td><td class="hide-m">${h(payName(e.payId))}${e.method && e.method !== '일반' ? ` <span class="muted small">${e.method}</span>` : ''}</td>
+    <td>${h(merchName(e))}${e.memo ? `<div class="muted small">${h(e.memo)}</div>` : ''}</td><td class="hide-m">${h(e.item)}</td><td class="n">${won(e.amount)}</td>
+    <td>${rc.length ? `<button class="btn sm" data-rview="${rc[0].id}">📎 ${rc.length}</button>` : '<span class="muted small">없음</span>'}</td><td>${billCell}</td>
+    <td style="white-space:nowrap"><button class="btn sm" data-edit="${e.id}">수정</button>${compact ? '' : ` <button class="btn sm danger" data-del="${e.id}">삭제</button>`}</td></tr>`;
+  }).join('')}</tbody></table></div>`;
+}
+function incomeTable(rows) {
+  if (!rows.length) return `<div class="empty">수입 내역이 없어요</div>`;
+  return `<div class="tablewrap"><table><thead><tr><th>날짜</th><th>내용</th><th>메모</th><th class="n">금액</th><th></th></tr></thead><tbody>${rows.map(i => `<tr><td>${fmtDate(i.date)}</td><td>${h(i.source)}</td><td>${h(i.memo)}</td><td class="n">${won(i.amount)}</td><td style="white-space:nowrap"><button class="btn sm" data-iedit="${i.id}">수정</button> <button class="btn sm danger" data-del="${i.id}">삭제</button></td></tr>`).join('')}</tbody></table></div>`;
+}
+function bindRowActions(root) {
+  $$('[data-edit]', root).forEach(b => b.onclick = () => editExpense(b.dataset.edit));
+  $$('[data-iedit]', root).forEach(b => b.onclick = () => editIncome(b.dataset.iedit));
+  $$('[data-del]', root).forEach(b => b.onclick = async () => {
+    const it = get(b.dataset.del); if (!it) return;
+    const bill = it.type === 'expense' ? billMap().get(it.id) : null;
+    if (!confirmBox(bill ? `이 건은 청구서 "${bill.title}"에 들어 있어요. 삭제하면 청구서에서도 빠집니다. 삭제할까요?` : '삭제할까요?')) return;
+    if (bill) { bill.expenseIds = bill.expenseIds.filter(x => x !== it.id); await save(bill); }
+    for (const r of list('receipt').filter(r => r.expenseIds.includes(it.id))) { r.expenseIds = r.expenseIds.filter(x => x !== it.id); await save(r); }
+    await remove(it.id); toast('삭제됨'); render();
+  });
+  $$('[data-rview]', root).forEach(b => b.onclick = () => { const id = b.closest('tr').dataset.id; showReceiptsOf(id); });
+}
+function editExpense(id) {
+  const e = get(id); if (!e) return;
+  const rc = receiptMap().get(id) || [];
+  openModal(mhd('지출 수정') + `<form id="eform">${expenseFormHTML(e)}</form>
+    <div class="hint">영수증: ${rc.length ? rc.map(r => `<span class="badge">${h(r.name)} <button class="btn link sm" data-unlink="${r.id}">연결 해제</button></span>`).join(' ') : '없음'}</div>
+    <div class="mft"><button class="btn" data-close>취소</button><button class="btn pri" data-ok>저장</button></div>`, {
+    mount: (box) => {
+      bindAmount(box); bindExpenseForm($('#eform', box));
+      $('[data-ok]', box).onclick = async () => { try { readExpenseForm($('#eform', box), e); await save(e); closeModal(); toast('수정됨'); render(); } catch (err) { toast(err.message); } };
+      $$('[data-unlink]', box).forEach(b => b.onclick = async () => { const r = get(b.dataset.unlink); r.expenseIds = r.expenseIds.filter(x => x !== id); await save(r); b.closest('.badge').remove(); toast('영수증 연결 해제'); render(); });
+    }
+  });
+}
+function editIncome(id) {
+  const i = get(id); if (!i) return;
+  openModal(mhd('수입 수정') + `<form id="iform">${incomeFormHTML(i)}</form><div class="mft"><button class="btn" data-close>취소</button><button class="btn pri" data-ok>저장</button></div>`, {
+    mount: (box) => { bindAmount(box); $('[data-ok]', box).onclick = async () => { try { readIncomeForm($('#iform', box), i); await save(i); closeModal(); render(); } catch (err) { toast(err.message); } }; }
+  });
+}
+
+/* ---------- 2. 내역 ---------- */
+function filteredExpenses() {
+  const f = S.f; const bm = billMap(), rm = receiptMap(); const q = (f.q || '').trim();
+  return expenses().filter(e => {
+    if (f.month && ym(e.date) !== f.month) return false;
+    if (f.cat && e.categoryId !== f.cat) return false;
+    if (f.pay && e.payId !== f.pay) return false;
+    if (f.bill === 'no' && !(isBillCat(e.categoryId) && !bm.has(e.id))) return false;
+    if (f.bill === 'yes' && !bm.has(e.id)) return false;
+    if (f.rc === 'yes' && !rm.has(e.id)) return false;
+    if (f.rc === 'no' && rm.has(e.id)) return false;
+    if (q && !(merchName(e) + ' ' + e.item + ' ' + e.memo).includes(q)) return false;
+    return true;
+  });
+}
+VIEWS.list = {
+  html() {
+    if (S.f.month === undefined) S.f.month = thisMonth();
+    const f = S.f; const rows = filteredExpenses(); const tot = rows.reduce((s, e) => s + e.amount, 0);
+    const selTot = [...S.sel].reduce((s, id) => s + (get(id)?.amount || 0), 0);
+    const incs = list('income').filter(i => !f.month || ym(i.date) === f.month).sort((a, b) => b.date.localeCompare(a.date));
+    return `<h1>내역</h1>
+    <div class="panel">
+      <div class="row">
+        <label class="f"><span>월</span><input type="month" data-f="month" value="${f.month || ''}"></label>
+        <label class="f"><span>분류</span><select data-f="cat"><option value="">전체</option>${cats().map(c => `<option value="${c.id}" ${f.cat === c.id ? 'selected' : ''}>${h(c.name)}</option>`).join('')}</select></label>
+        <label class="f"><span>결제수단</span><select data-f="pay"><option value="">전체</option>${[...cards(), ...FIXED_PAY].map(c => `<option value="${c.id}" ${f.pay === c.id ? 'selected' : ''}>${h(c.name)}</option>`).join('')}</select></label>
+        <label class="f"><span>청구</span><select data-f="bill"><option value="">전체</option><option value="no" ${f.bill === 'no' ? 'selected' : ''}>미청구만</option><option value="yes" ${f.bill === 'yes' ? 'selected' : ''}>청구됨만</option></select></label>
+        <label class="f"><span>영수증</span><select data-f="rc"><option value="">전체</option><option value="yes" ${f.rc === 'yes' ? 'selected' : ''}>있음</option><option value="no" ${f.rc === 'no' ? 'selected' : ''}>없음</option></select></label>
+        <label class="f grow"><span>검색</span><input data-f="q" value="${h(f.q || '')}" placeholder="구매처·품목·메모"></label>
+        <button class="btn" data-allmonths>${f.month ? '전체 기간 보기' : '이번 달'}</button>
+      </div>
+    </div>
+    <div class="panel">
+      <div class="toolbar">
+        <button class="btn pri" data-upload>📎 영수증 업로드</button>
+        <button class="btn" data-mkbill ${S.sel.size ? '' : 'disabled'}>선택 건으로 청구서 만들기</button>
+        <span class="sum">${S.sel.size ? `선택 ${S.sel.size}건 <b>${won(selTot)}</b> · ` : ''}${rows.length}건 합계 <b>${won(tot)}</b></span>
+      </div>
+      ${expenseTable(rows, { selectable: true })}
+    </div>
+    <div class="panel"><h2>수입 ${f.month ? `(${monthLabel(f.month)})` : ''}</h2>${incomeTable(incs)}</div>`;
+  },
+  mount(root) {
+    $$('[data-f]', root).forEach(el => el.addEventListener(el.tagName === 'INPUT' && el.type !== 'month' ? 'change' : 'change', () => { S.f[el.dataset.f] = el.value; render(); }));
+    $('[data-allmonths]', root).onclick = () => { S.f.month = S.f.month ? '' : thisMonth(); render(); };
+    $$('[data-sel]', root).forEach(c => c.onchange = () => { c.checked ? S.sel.add(c.dataset.sel) : S.sel.delete(c.dataset.sel); render(); });
+    const all = $('[data-selall]', root); if (all) all.onchange = () => { const ids = filteredExpenses().map(e => e.id); all.checked ? ids.forEach(i => S.sel.add(i)) : ids.forEach(i => S.sel.delete(i)); render(); };
+    $('[data-upload]', root).onclick = () => receiptUploadDialog([...S.sel]);
+    $('[data-mkbill]', root).onclick = () => {
+      const exps = [...S.sel].map(get).filter(Boolean);
+      const catsSel = [...new Set(exps.map(e => e.categoryId))];
+      if (catsSel.length !== 1 || !isBillCat(catsSel[0])) return toast('청구 분류 하나에 속한 건들만 골라 주세요');
+      const bm = billMap(); if (exps.some(e => bm.has(e.id))) return toast('이미 청구된 건이 섞여 있어요');
+      billDialog('topic', { categoryId: catsSel[0], preIds: exps.map(e => e.id) });
+    };
+    bindRowActions(root);
+  }
+};
+
+/* ---------- 영수증 ---------- */
+async function compressImage(file) {
+  if (!file.type.startsWith('image/') || file.type === 'image/gif') return file;
+  try {
+    const bmp = await createImageBitmap(file);
+    const maxSide = 2400; const k = Math.min(1, maxSide / Math.max(bmp.width, bmp.height));
+    if (k === 1 && file.size < 1.5e6) return file;
+    const c = document.createElement('canvas'); c.width = Math.round(bmp.width * k); c.height = Math.round(bmp.height * k);
+    const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height); g.drawImage(bmp, 0, 0, c.width, c.height);
+    return await new Promise(r => c.toBlob(b => r(b || file), 'image/jpeg', 0.85));
+  } catch { return file; }
+}
+function receiptUploadDialog(preIds = []) {
+  const chosen = new Set(preIds);
+  let fm = preIds.length ? '' : thisMonth(), fc = '';
+  const rowsHTML = () => {
+    const rm = receiptMap();
+    const rows = expenses().filter(e => (chosen.has(e.id)) || ((!fm || ym(e.date) === fm) && (!fc || e.categoryId === fc)));
+    return rows.length ? `<div class="tablewrap" style="max-height:40vh"><table><thead><tr><th></th><th>날짜</th><th>분류</th><th>구매처</th><th class="n">금액</th><th>영수증</th></tr></thead><tbody>${rows.map(e => `<tr class="${chosen.has(e.id) ? 'sel' : ''}"><td><input type="checkbox" data-ch="${e.id}" ${chosen.has(e.id) ? 'checked' : ''}></td><td>${fmtDate(e.date)}</td><td>${h(catName(e.categoryId))}</td><td>${h(merchName(e))}${e.item ? ` <span class="muted small">${h(e.item)}</span>` : ''}</td><td class="n">${won(e.amount)}</td><td>${(rm.get(e.id) || []).length ? '📎' : ''}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">조건에 맞는 지출이 없어요</div>';
+  };
+  openModal(mhd('영수증 업로드') + `
+    <label class="f"><span><b>1. 영수증 파일</b> (사진·PDF, 여러 개 가능)</span><input type="file" name="files" multiple accept="image/*,application/pdf"></label>
+    <h3 style="margin-top:14px">2. 이 영수증에 해당하는 지출 건 선택 (여러 건 가능)</h3>
+    <div class="row" style="margin-bottom:8px"><label class="f"><span>월</span><input type="month" name="fm" value="${fm}"></label>
+    <label class="f"><span>분류</span><select name="fc"><option value="">전체</option>${cats().map(c => `<option value="${c.id}">${h(c.name)}</option>`).join('')}</select></label><div class="grow"></div><span class="sub" data-cnt></span></div>
+    <div data-rows></div>
+    <div class="mft"><button class="btn" data-close>취소</button><button class="btn pri" data-ok>첨부</button></div>`, {
+    wide: true, mount: (box) => {
+      const draw = () => { $('[data-rows]', box).innerHTML = rowsHTML(); $('[data-cnt]', box).textContent = `선택 ${chosen.size}건`; $$('[data-ch]', box).forEach(c => c.onchange = () => { c.checked ? chosen.add(c.dataset.ch) : chosen.delete(c.dataset.ch); draw(); }); };
+      draw();
+      $('[name=fm]', box).onchange = (e) => { fm = e.target.value; draw(); };
+      $('[name=fc]', box).onchange = (e) => { fc = e.target.value; draw(); };
+      $('[data-ok]', box).onclick = async () => {
+        const files = [...$('[name=files]', box).files];
+        if (!files.length) return toast('파일을 고르세요');
+        if (!chosen.size) return toast('지출 건을 하나 이상 고르세요');
+        const btn = $('[data-ok]', box); btn.disabled = true; btn.textContent = '저장 중…';
+        for (const f of files) {
+          const blob = await compressImage(f);
+          const r = { id: uid(), type: 'receipt', name: f.name, mime: blob.type || f.type, size: blob.size, expenseIds: [...chosen] };
+          await putBlob(r.id, blob); await save(r);
+        }
+        closeModal(); toast(`영수증 ${files.length}개를 ${chosen.size}건에 연결했어요`); S.sel.clear(); render();
+      };
+    }
+  });
+}
+async function blobURL(rid) { const b = await getBlob(rid); return b ? URL.createObjectURL(b) : null; }
+async function showReceiptsOf(expId) {
+  const rs = receiptMap().get(expId) || []; if (!rs.length) return;
+  const box = openModal(mhd('영수증') + `<div class="gallery" data-g></div>`, { wide: true });
+  await fillGallery($('[data-g]', box), rs, null);
+}
+async function viewReceipt(r) {
+  const url = await blobURL(r.id); if (!url) return toast('이 기기에 파일이 없어요. 동기화를 먼저 해 주세요.');
+  if (r.mime === 'application/pdf') { window.open(url, '_blank'); return; }
+  openModal(mhd(h(r.name)) + `<div style="text-align:center"><img src="${url}" style="max-width:100%"></div>`, { wide: true });
+}
+function receiptCaption(r, scopeIds) {
+  const ids = scopeIds ? r.expenseIds.filter(id => scopeIds.includes(id)) : r.expenseIds;
+  return ids.map(get).filter(Boolean).map(e => `${fmtDate(e.date)} ${merchName(e)} ${won(e.amount)}`).join(' / ');
+}
+async function fillGallery(el, rs, bill) {
+  const ink = localStorage.getItem('gg_ink') !== '0';
+  el.innerHTML = '';
+  for (const r of rs) {
+    const url = await blobURL(r.id);
+    const d = document.createElement('div'); d.className = 'gitem';
+    d.innerHTML = `<div class="thumb ${ink ? 'ink' : ''}">${!url ? '<span class="muted small">기기에 없음<br>(동기화 필요)</span>' : r.mime === 'application/pdf' ? '<span class="pdficon">PDF</span>' : `<img src="${url}">`}</div>
+      <div class="cap">${h(receiptCaption(r, bill ? bill.expenseIds : null))}${bill ? `<div class="muted">${h(bill.title)}</div>` : ''}</div>
+      <div class="act"><button class="btn sm" data-p>🖨 인쇄</button><button class="btn sm" data-v>크게 보기</button><button class="btn sm danger" data-d>삭제</button></div>`;
+    $('.thumb', d).onclick = () => viewReceipt(r); $('[data-v]', d).onclick = () => viewReceipt(r);
+    $('[data-p]', d).onclick = () => printReceipts([r], bill);
+    $('[data-d]', d).onclick = async () => { if (!confirmBox('이 영수증 파일을 삭제할까요? 연결된 모든 지출 건에서 빠집니다.')) return; await remove(r.id); await delBlob(r.id); d.remove(); toast('영수증 삭제됨'); };
+    el.appendChild(d);
+  }
+}
+
+/* ---------- 인쇄 ---------- */
+function doPrint(html) {
+  const pa = $('#print-area'); pa.innerHTML = html;
+  const imgs = $$('img', pa);
+  Promise.all(imgs.map(i => i.complete ? 0 : new Promise(r => { i.onload = i.onerror = r; }))).then(() => {
+    setTimeout(() => { window.print(); }, 50);
+  });
+}
+window.addEventListener('afterprint', () => { const pa = $('#print-area'); if (pa) pa.innerHTML = ''; });
+/* 잉크 절약: 흑백 + 배경 날리기 */
+function inkCanvas(img, sx, sy, sw, sh, ink) {
+  const maxW = 1400; const k = Math.min(1, maxW / sw);
+  const c = document.createElement('canvas'); c.width = Math.round(sw * k); c.height = Math.round(sh * k);
+  const g = c.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.drawImage(img, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  if (ink) {
+    const d = g.getImageData(0, 0, c.width, c.height); const p = d.data;
+    for (let i = 0; i < p.length; i += 4) { let v = 0.299 * p[i] + 0.587 * p[i + 1] + 0.114 * p[i + 2]; v = (v - 70) * 255 / (190 - 70); v = v < 0 ? 0 : v > 255 ? 255 : v; p[i] = p[i + 1] = p[i + 2] = v; }
+    g.putImageData(d, 0, 0);
+  }
+  return c.toDataURL(ink ? 'image/png' : 'image/jpeg', 0.9);
+}
+async function printReceipts(rs, bill) {
+  const ink = localStorage.getItem('gg_ink') !== '0';
+  const PAGE_H = 255; // mm, 캡션 여유 포함
+  let html = ''; const pdfs = [];
+  for (const r of rs) {
+    if (r.mime === 'application/pdf') { pdfs.push(r); continue; }
+    const b = await getBlob(r.id); if (!b) continue;
+    const img = await createImageBitmap(b).catch(() => null); if (!img) continue;
+    const ratio = img.height / img.width;
+    let wmm = ratio >= 1.3 ? 76 : 180;       // 세로로 긴 종이 영수증은 실물 폭(약 76mm), 넓은 캡처는 180mm
+    let hmm = wmm * ratio;
+    const cap = `<div class="rcap">${h(receiptCaption(r, bill ? bill.expenseIds : null))}${bill ? ' · ' + h(bill.title) : ''}</div>`;
+    if (hmm > PAGE_H && hmm * 0.9 <= PAGE_H) { const k = PAGE_H / hmm; wmm *= k; hmm = PAGE_H; }   // 90%까지만 축소
+    if (hmm <= PAGE_H) {
+      html += `<div class="rprint" style="width:${wmm}mm"><img src="${inkCanvas(img, 0, 0, img.width, img.height, ink)}" style="width:${wmm}mm">${cap}</div>`;
+    } else {                                                                                       // 더 길면 페이지를 나눠 이어 붙이기
+      const segPx = Math.floor(img.height * PAGE_H / hmm); let y = 0, n = 1; const total = Math.ceil(img.height / segPx);
+      while (y < img.height) {
+        const sh = Math.min(segPx, img.height - y);
+        html += `<div class="rprint pb" style="width:${wmm}mm"><img src="${inkCanvas(img, 0, y, img.width, sh, ink)}" style="width:${wmm}mm"><div class="rcap">(${n}/${total}${n < total ? ', 이어짐' : ''}) ${y + sh >= img.height ? cap.replace(/<\/?div[^>]*>/g, '') : ''}</div></div>`;
+        y += sh; n++;
+      }
+    }
+  }
+  if (pdfs.length) { for (const r of pdfs) { const u = await blobURL(r.id); if (u) window.open(u, '_blank'); } toast('PDF 영수증은 새 탭에서 열렸어요. 거기서 인쇄하세요.'); }
+  if (html) doPrint(html);
+}
+function billPaperHTML(b) {
+  const st = settings(); const c = get(b.categoryId); const rm = receiptMap();
+  const rows = b.expenseIds.map(get).filter(Boolean).sort((x, y) => x.date.localeCompare(y.date));
+  const tot = billTotal(b), paid = billPaid(b);
+  return `<div class="paper"><h1>청 구 서</h1>
+  <div class="meta"><div><b>받는 분</b> ${h(b.recipient || c?.recipient || c?.name || '')}</div><div><b>발행일</b> ${h(b.issued || '')}</div>
+  <div><b>청구 건명</b> ${h(b.title)}</div><div><b>대상 기간</b> ${rows.length ? fmtDate(rows[0].date) + ' ~ ' + fmtDate(rows[rows.length - 1].date) : '-'}</div>
+  <div><b>청구인</b> ${h(st.ownerName)} ${h(st.ownerPhone)}</div></div>
+  <table><thead><tr><th>No</th><th>날짜</th><th>구매처</th><th>품목</th><th>메모</th><th class="n">금액</th><th>영수증</th></tr></thead><tbody>
+  ${rows.map((e, i) => `<tr><td>${i + 1}</td><td>${fmtDate(e.date)}</td><td>${h(merchName(e))}</td><td>${h(e.item)}</td><td>${h(e.memo)}</td><td class="n">${won(e.amount)}</td><td>${(rm.get(e.id) || []).length ? '첨부' : ''}</td></tr>`).join('')}
+  </tbody></table>
+  <div class="tot">합계 ${won(tot)}</div>
+  ${paid > 0 ? `<div style="text-align:right">받은 금액 ${won(paid)} · <b>남은 금액 ${won(tot - paid)}</b></div>` : ''}
+  ${b.memo ? `<p>${h(b.memo)}</p>` : ''}
+  <div class="acct"><b>입금 계좌</b> ${h(st.bank)} ${h(st.account)} ${st.holder ? '(예금주 ' + h(st.holder) + ')' : ''}<div class="small sub" style="margin-top:4px">${h(st.billNote || '')}</div></div></div>`;
+}
+
+/* ---------- 3. 청구 ---------- */
+VIEWS.bills = {
+  html() {
+    if (S.billId && get(S.billId)) return billDetailHTML(get(S.billId));
+    const bs = bills().filter(b => S.billFilter === 'all' || (S.billFilter === 'open' ? billStatus(b)[0] !== '완료' : billStatus(b)[0] === '완료'));
+    const bm = billMap();
+    const unbilled = cats().filter(c => c.kind === 'bill').map(c => { const xs = list('expense').filter(e => e.categoryId === c.id && !bm.has(e.id)); return { c, n: xs.length, s: xs.reduce((a, e) => a + e.amount, 0) }; });
+    const outstanding = bills().reduce((s, b) => s + Math.max(0, billTotal(b) - billPaid(b)), 0);
+    return `<h1>청구</h1>
+    <div class="kpis"><div class="kpi"><div class="l">받아야 할 돈 (청구서 기준)</div><div class="v bad">${won(outstanding)}</div></div>
+    ${unbilled.map(u => `<div class="kpi"><div class="l">${h(u.c.name)} · 미청구 ${u.n}건</div><div class="v">${won(u.s)}</div></div>`).join('')}</div>
+    <div class="panel"><div class="toolbar"><button class="btn pri" data-new="monthly">＋ 월별 청구서</button><button class="btn pri" data-new="topic">＋ 주제별 청구서</button>
+    <div class="seg" style="margin-left:auto">${[['open', '진행 중'], ['done', '완료'], ['all', '전체']].map(([k, t]) => `<button data-bf="${k}" class="${S.billFilter === k ? 'on' : ''}">${t}</button>`).join('')}</div></div>
+    ${bs.length ? `<div class="tablewrap"><table><thead><tr><th>발행일</th><th>건명</th><th>분류</th><th class="n">건수</th><th class="n">청구액</th><th class="n">받은 금액</th><th class="n">남은 금액</th><th>상태</th></tr></thead><tbody>
+    ${bs.map(b => { const [st, cl] = billStatus(b); const t = billTotal(b), p = billPaid(b); return `<tr style="cursor:pointer" data-open="${b.id}"><td>${fmtDate(b.issued)}</td><td><b>${h(b.title)}</b> <span class="badge">${b.kind === 'topic' ? '주제별' : '월별'}</span></td><td>${h(catName(b.categoryId))}</td><td class="n">${b.expenseIds.length}</td><td class="n">${won(t)}</td><td class="n">${won(p)}</td><td class="n">${won(t - p)}</td><td><span class="badge ${cl}">${st}</span></td></tr>`; }).join('')}
+    </tbody></table></div>` : '<div class="empty">청구서가 없어요</div>'}</div>`;
+  },
+  mount(root) {
+    if (S.billId && get(S.billId)) return mountBillDetail(root, get(S.billId));
+    $$('[data-new]', root).forEach(b => b.onclick = () => billDialog(b.dataset.new));
+    $$('[data-bf]', root).forEach(b => b.onclick = () => { S.billFilter = b.dataset.bf; render(); });
+    $$('[data-open]', root).forEach(tr => tr.onclick = () => { S.billId = tr.dataset.open; render(); });
+  }
+};
+function billDialog(kind, { categoryId, preIds = [], bill } = {}) {
+  const billCats = cats().filter(c => c.kind === 'bill');
+  if (!billCats.length) return toast('청구 분류가 없어요. 설정에서 추가하세요.');
+  let cat = bill?.categoryId || categoryId || billCats[0].id;
+  let from = prevMonth(thisMonth()), to = prevMonth(thisMonth());
+  const chosen = new Set(bill ? bill.expenseIds : preIds);
+  const editing = !!bill;
+  const candidates = () => {
+    const bm = billMap();
+    return expenses().filter(e => e.categoryId === cat && (!bm.has(e.id) || (bill && bm.get(e.id).id === bill.id)) && (kind === 'topic' || editing || (ym(e.date) >= from && ym(e.date) <= to)));
+  };
+  const autoTitle = () => { const c = get(cat); return kind === 'monthly' ? `${from === to ? monthLabel(from) : monthLabel(from) + '~' + monthLabel(to)} ${c?.recipient || c?.name} 청구` : ''; };
+  openModal(mhd(editing ? '청구서 항목 편집' : kind === 'monthly' ? '월별 청구서 만들기' : '주제별 청구서 만들기') + `
+    <div class="row">
+      <label class="f"><span>분류</span><select name="cat" ${editing ? 'disabled' : ''}>${billCats.map(c => `<option value="${c.id}" ${c.id === cat ? 'selected' : ''}>${h(c.name)}</option>`).join('')}</select></label>
+      ${kind === 'monthly' && !editing ? `<label class="f"><span>시작 월</span><input type="month" name="from" value="${from}"></label><label class="f"><span>끝 월</span><input type="month" name="to" value="${to}"></label>` : ''}
+      <label class="f grow"><span>건명 ${kind === 'topic' ? '<span class="muted small">(예: 새생명전도축제, 교회 방송장비)</span>' : ''}</span><input name="title" value="${h(bill?.title || '')}" placeholder="${h(autoTitle())}"></label>
+      ${editing ? '' : `<label class="f"><span>발행일</span><input type="date" name="issued" value="${today()}"></label>`}
+    </div>
+    <div class="hint">${kind === 'monthly' && !editing ? '기간 안의 <b>미청구</b> 건이 모두 담겨요. 빼고 싶은 건은 체크를 해제하세요.' : '청구서에 넣을 <b>미청구</b> 건을 골라 주세요.'}</div>
+    <div data-rows></div><div class="toolbar" style="margin-top:8px"><span class="sum" data-tot></span></div>
+    <div class="mft"><button class="btn" data-close>취소</button><button class="btn pri" data-ok>${editing ? '저장' : '청구서 만들기'}</button></div>`, {
+    wide: true, mount: (box) => {
+      const draw = (reset) => {
+        const cs = candidates();
+        if (reset && kind === 'monthly' && !editing) { chosen.clear(); cs.forEach(e => chosen.add(e.id)); }
+        [...chosen].forEach(id => { if (!cs.find(e => e.id === id)) chosen.delete(id); });
+        $('[data-rows]', box).innerHTML = cs.length ? `<div class="tablewrap" style="max-height:42vh"><table><thead><tr><th></th><th>날짜</th><th>구매처</th><th>품목</th><th>메모</th><th class="n">금액</th></tr></thead><tbody>${cs.map(e => `<tr class="${chosen.has(e.id) ? 'sel' : ''}"><td><input type="checkbox" data-ch="${e.id}" ${chosen.has(e.id) ? 'checked' : ''}></td><td>${fmtDate(e.date)}</td><td>${h(merchName(e))}</td><td>${h(e.item)}</td><td>${h(e.memo)}</td><td class="n">${won(e.amount)}</td></tr>`).join('')}</tbody></table></div>` : '<div class="empty">미청구 건이 없어요</div>';
+        $('[data-tot]', box).innerHTML = `선택 ${chosen.size}건 · <b>${won([...chosen].reduce((s, id) => s + (get(id)?.amount || 0), 0))}</b>`;
+        $$('[data-ch]', box).forEach(c => c.onchange = () => { c.checked ? chosen.add(c.dataset.ch) : chosen.delete(c.dataset.ch); draw(); });
+        $('[name=title]', box).placeholder = autoTitle();
+      };
+      draw(true);
+      $('[name=cat]', box).onchange = (e) => { cat = e.target.value; chosen.clear(); draw(true); };
+      if ($('[name=from]', box)) { $('[name=from]', box).onchange = (e) => { from = e.target.value; if (to < from) { to = from; $('[name=to]', box).value = to; } draw(true); }; $('[name=to]', box).onchange = (e) => { to = e.target.value; draw(true); }; }
+      $('[data-ok]', box).onclick = async () => {
+        if (!chosen.size) return toast('지출 건을 하나 이상 고르세요');
+        const title = $('[name=title]', box).value.trim() || autoTitle();
+        if (!title) return toast('건명을 입력하세요');
+        if (editing) { bill.expenseIds = [...chosen]; bill.title = title; await save(bill); closeModal(); render(); return; }
+        const b = { id: uid(), type: 'bill', kind, title, categoryId: cat, recipient: get(cat)?.recipient || '', expenseIds: [...chosen], issued: $('[name=issued]', box).value || today(), payments: [], memo: '' };
+        await save(b); closeModal(); S.sel.clear(); S.view = 'bills'; S.billId = b.id; render(); toast('청구서를 만들었어요');
+      };
+    }
+  });
+}
+function billDetailHTML(b) {
+  const [st, cl] = billStatus(b); const t = billTotal(b), p = billPaid(b);
+  const rcount = new Set(b.expenseIds.flatMap(id => (receiptMap().get(id) || []).map(r => r.id))).size;
+  return `<div class="toolbar"><button class="btn" data-back>← 청구서 목록</button><h1 style="margin:0 0 0 6px">${h(b.title)}</h1><span class="badge ${cl}">${st}</span></div>
+  <div class="kpis"><div class="kpi"><div class="l">청구액</div><div class="v">${won(t)}</div></div><div class="kpi"><div class="l">받은 금액</div><div class="v good">${won(p)}</div></div><div class="kpi"><div class="l">남은 금액</div><div class="v ${t - p > 0 ? 'bad' : ''}">${won(t - p)}</div></div></div>
+  <div class="panel"><div class="toolbar"><button class="btn pri" data-print>🖨 청구서 인쇄</button><button class="btn" data-gallery>📎 영수증 모아보기 (${rcount})</button><button class="btn" data-items>항목 추가/빼기</button><button class="btn" data-meta>받는 분·메모 수정</button><button class="btn danger" data-delbill>청구서 삭제</button></div>
+  <div class="row" style="margin-bottom:12px">
+    <label class="f"><span>입금일</span><input type="date" name="pdate" value="${today()}"></label><label class="f"><span>받은 금액</span><input class="amt" name="pamt" inputmode="numeric" value="${fmtInt(Math.max(0, t - p))}"></label>
+    <label class="f grow"><span>메모</span><input name="pmemo" placeholder="예: 계좌이체, 현금"></label><button class="btn pri" data-pay>입금 기록</button></div>
+  ${(b.payments || []).length ? `<table style="margin-bottom:14px"><thead><tr><th>입금일</th><th class="n">금액</th><th>메모</th><th></th></tr></thead><tbody>${b.payments.map(pm => `<tr><td>${fmtDate(pm.date)}</td><td class="n">${won(pm.amount)}</td><td>${h(pm.memo)}</td><td><button class="btn sm danger" data-pdel="${pm.id}">삭제</button></td></tr>`).join('')}</tbody></table>` : '<p class="sub small">아직 입금 기록이 없어요.</p>'}
+  </div>
+  <div class="panel" style="overflow:auto">${billPaperHTML(b)}</div>`;
+}
+function mountBillDetail(root, b) {
+  $('[data-back]', root).onclick = () => { S.billId = null; render(); };
+  $('[data-print]', root).onclick = () => doPrint(billPaperHTML(b));
+  $('[data-items]', root).onclick = () => billDialog(b.kind, { bill: b });
+  $('[data-gallery]', root).onclick = async () => {
+    const rs = [...new Map(b.expenseIds.flatMap(id => receiptMap().get(id) || []).map(r => [r.id, r])).values()];
+    const ink = localStorage.getItem('gg_ink') !== '0';
+    const box = openModal(mhd('영수증 모아보기 · ' + h(b.title)) + `<div class="toolbar"><label class="chip ${ink ? 'on' : ''}" data-ink>🖤 잉크 절약 (흑백·배경 지우기)</label><button class="btn" data-pall ${rs.length ? '' : 'disabled'}>전체 인쇄</button><span class="sum sub small">종이 영수증은 실물 폭(약 76mm), 넓은 캡처는 180mm로 인쇄돼요</span></div>${rs.length ? '<div class="gallery" data-g></div>' : '<div class="empty">연결된 영수증이 없어요</div>'}
+      ${(() => { const rm = receiptMap(); const miss = b.expenseIds.map(get).filter(e => e && !(rm.get(e.id) || []).length); return miss.length ? `<div class="hint">영수증 없는 건 ${miss.length}개: ${miss.map(e => h(`${fmtDate(e.date)} ${merchName(e)} ${won(e.amount)}`)).join(', ')}</div>` : ''; })()}`, { wide: true });
+    if (rs.length) await fillGallery($('[data-g]', box), rs, b);
+    $('[data-ink]', box).onclick = async () => { const on = localStorage.getItem('gg_ink') === '0'; localStorage.setItem('gg_ink', on ? '1' : '0'); $('[data-ink]', box).classList.toggle('on', on); if (rs.length) await fillGallery($('[data-g]', box), rs, b); };
+    const pall = $('[data-pall]', box); if (pall) pall.onclick = () => printReceipts(rs, b);
+  };
+  $('[data-meta]', root).onclick = () => {
+    openModal(mhd('받는 분·메모') + `<label class="f"><span>건명</span><input name="t" value="${h(b.title)}"></label><label class="f" style="margin-top:8px"><span>받는 분</span><input name="r" value="${h(b.recipient || '')}"></label><label class="f" style="margin-top:8px"><span>발행일</span><input type="date" name="i" value="${b.issued || ''}"></label><label class="f" style="margin-top:8px"><span>청구서 메모 (인쇄됨)</span><textarea name="m">${h(b.memo || '')}</textarea></label><div class="mft"><button class="btn" data-close>취소</button><button class="btn pri" data-ok>저장</button></div>`, {
+      mount: (box) => { $('[data-ok]', box).onclick = async () => { b.title = $('[name=t]', box).value.trim() || b.title; b.recipient = $('[name=r]', box).value.trim(); b.issued = $('[name=i]', box).value; b.memo = $('[name=m]', box).value; await save(b); closeModal(); render(); }; }
+    });
+  };
+  $('[data-delbill]', root).onclick = async () => { if (!confirmBox('청구서를 삭제할까요? 담긴 지출 건들은 다시 "미청구"가 됩니다.')) return; await remove(b.id); S.billId = null; render(); };
+  $('[data-pay]', root).onclick = async () => { const a = num($('[name=pamt]', root).value); if (!a) return toast('금액을 입력하세요'); b.payments = [...(b.payments || []), { id: uid(), date: $('[name=pdate]', root).value || today(), amount: a, memo: $('[name=pmemo]', root).value.trim() }]; await save(b); toast('입금 기록됨'); render(); };
+  $$('[data-pdel]', root).forEach(x => x.onclick = async () => { b.payments = b.payments.filter(p => p.id !== x.dataset.pdel); await save(b); render(); });
+}
+
+/* ---------- 4. 카드 ---------- */
+VIEWS.cards = {
+  html() {
+    const m = S.cardMonth; const cs = cards();
+    return `<h1>카드 실적·혜택</h1>
+    <div class="panel"><div class="row"><label class="f"><span>기준 월</span><input type="month" data-cm value="${m}"></label><div class="grow"></div>
+    <button class="btn" data-calc>🧮 어느 카드로 결제할까?</button><button class="btn pri" data-addcard>＋ 카드 추가</button>${cs.length ? '' : '<button class="btn" data-sample>예시 카드 2장 넣기</button>'}</div>
+    <div class="hint">실적은 달력 기준(1일~말일)으로 계산해요. 이번 달 혜택은 <b>전월 실적</b>으로 정해지고, 이번 달 실적은 <b>다음 달 혜택</b>을 위한 거예요. 앱을 쓰기 전 달의 실적은 [실적 직접 입력]으로 넣어 주세요.</div></div>
+    ${cs.length ? `<div class="cardgrid">${cs.map(c => cardBlock(c, m)).join('')}</div>` : '<div class="panel empty">등록된 카드가 없어요. [＋ 카드 추가]로 시작하세요.</div>'}`;
+  },
+  mount(root) {
+    $('[data-cm]', root).onchange = (e) => { S.cardMonth = e.target.value || thisMonth(); render(); };
+    $('[data-addcard]', root).onclick = () => cardEditor();
+    $('[data-calc]', root).onclick = () => calcDialog();
+    const sm = $('[data-sample]', root); if (sm) sm.onclick = addSampleCards;
+    $$('[data-cedit]', root).forEach(b => b.onclick = () => cardEditor(get(b.dataset.cedit)));
+    $$('[data-adj]', root).forEach(b => b.onclick = () => adjustDialog(get(b.dataset.adj)));
+    $$('[data-adjdel]', root).forEach(b => b.onclick = async () => { await remove(b.dataset.adjdel); render(); });
+    $$('[data-actual]', root).forEach(inp => inp.onchange = async () => {
+      const [cid, mo] = inp.dataset.actual.split('|'); const id = `actual_${cid}_${mo}`;
+      const it = S.items.get(id) || { id, type: 'actual', cardId: cid, month: mo }; it.amount = num(inp.value); it.deleted = false; await save(it); render();
+    });
+  }
+};
+function cardBlock(c, m) {
+  const calc = cardMonthCalc(c, m);
+  const used = cardExpenses(c.id, m).reduce((s, e) => s + e.amount, 0);
+  const condRows = (c.conds || []).map(cd => {
+    const prev = perf(c, prevMonth(m), cd.scope), cur = perf(c, m, cd.scope), goal = num(cd.amount);
+    const pct = goal ? Math.min(100, cur / goal * 100) : 100; const ok = cur >= goal;
+    return `<div class="rule"><div style="display:flex;justify-content:space-between"><b>${h(cd.name || '실적 조건')}</b><span class="small">${{ all: '전체', domestic: '국내', overseas: '해외' }[cd.scope]} ${won(goal)}</span></div>
+      <div class="small">이번 달 혜택(전월 ${won(prev)}): ${prev >= goal ? '<span class="badge good">충족</span>' : '<span class="badge bad">미충족 → 이번 달 혜택 없음</span>'}</div>
+      <div class="bar ${ok ? 'done' : ''}"><i style="width:${pct}%"></i></div>
+      <div class="small">다음 달 혜택용: ${won(cur)} / ${won(goal)} ${ok ? '<span class="good">✓ 달성</span>' : `→ <b class="warnc">${won(goal - cur)} 더</b>`}</div></div>`;
+  }).join('');
+  const ruleRows = (c.rules || []).map(r => {
+    const elig = calc.rules.includes(r); const u = calc.state.used[r.id] || 0;
+    return `<div class="rule"><div style="display:flex;justify-content:space-between;gap:8px"><b>${h(r.name || '혜택')}</b><span>${elig ? won(u) : '<span class="badge bad">조건 미충족</span>'}</span></div>
+      <div class="small sub">${h(ruleDesc(c, r))}</div>${elig ? `<div class="small">${remainText(r, u)}</div>` : ''}</div>`;
+  }).join('');
+  const adjs = list('adjust').filter(a => a.cardId === c.id && (a.month === m || a.month === prevMonth(m))).sort((a, b) => a.month.localeCompare(b.month));
+  const actual = S.items.get(`actual_${c.id}_${m}`);
+  return `<div class="ccard"><div class="hd"><div><div class="nm">${h(c.name)}</div><div class="small sub">${h(c.issuer || '')}${num(c.limit) ? ` · 한도 ${won(c.limit)}` : ''}</div></div><button class="btn sm" data-cedit="${c.id}">편집</button></div>
+    <div class="small">${monthLabel(m)} 사용 <b>${won(used)}</b>${num(c.limit) ? ` <span class="muted">(한도의 ${Math.round(used / num(c.limit) * 100)}%)</span>` : ''}</div>
+    ${condRows || '<div class="rule small muted">실적 조건 없음</div>'}
+    ${ruleRows || '<div class="rule small muted">혜택 규칙 없음</div>'}
+    <div class="rule" style="display:flex;justify-content:space-between;align-items:center;gap:8px"><span>예상 혜택 합계 <b>${won(calc.state.total)}</b>${num(c.totalCap) ? ` <span class="small muted">(통합한도 ${won(c.totalCap)})</span>` : ''}</span>
+      <label class="small" style="display:flex;gap:4px;align-items:center">실제 적립 <input class="amt" style="width:100px;padding:4px 6px" data-actual="${c.id}|${m}" value="${fmtInt(actual && !actual.deleted ? actual.amount : 0)}"></label></div>
+    <div class="rule small"><div style="display:flex;justify-content:space-between"><span class="sub">실적 직접 입력 (전월·이번 달)</span><button class="btn sm" data-adj="${c.id}">＋ 추가</button></div>
+      ${adjs.map(a => `<div>${monthLabel(a.month)} · ${{ all: '전체', domestic: '국내', overseas: '해외' }[a.scope]} ${won(a.amount)} ${h(a.memo || '')} <button class="btn link sm" data-adjdel="${a.id}">삭제</button></div>`).join('')}</div>
+  </div>`;
+}
+function adjustDialog(c) {
+  openModal(mhd(`실적 직접 입력 · ${h(c.name)}`) + `<div class="hint">앱 사용 전 달의 실적이나, 앱에 입력하지 않은 사용액을 더해요. 여러 줄 입력할 수 있어요. 빼야 하면 음수(-)로 넣으세요.</div>
+    <div class="row"><label class="f"><span>월</span><input type="month" name="m" value="${prevMonth(S.cardMonth)}"></label><label class="f"><span>범위</span><select name="s"><option value="all">전체</option><option value="domestic">국내</option><option value="overseas">해외</option></select></label>
+    <label class="f"><span>금액</span><input class="amt" name="a" inputmode="numeric"></label><label class="f grow"><span>메모</span><input name="memo" placeholder="예: 11월 카드사 앱 실적"></label></div>
+    <div class="mft"><button class="btn" data-close>취소</button><button class="btn pri" data-ok>추가</button></div>`, {
+    mount: (box) => { bindAmount(box); $('[data-ok]', box).onclick = async () => { const a = num($('[name=a]', box).value); if (!a) return toast('금액을 입력하세요'); await save({ id: uid(), type: 'adjust', cardId: c.id, month: $('[name=m]', box).value, scope: $('[name=s]', box).value, amount: a, memo: $('[name=memo]', box).value }); closeModal(); render(); }; }
+  });
+}
+function cardEditor(card) {
+  const d = card ? JSON.parse(JSON.stringify(card)) : { id: uid(), type: 'card', name: '', issuer: '', limit: 0, giftPerf: false, giftReward: false, totalCap: 0, order: cards().length, conds: [], rules: [] };
+  const inds = settings().industries;
+  const body = () => `
+    <div class="row"><label class="f grow"><span>카드 이름</span><input data-k="name" value="${h(d.name)}" placeholder="예: 와우리"></label><label class="f grow"><span>카드사</span><input data-k="issuer" value="${h(d.issuer)}" placeholder="예: 우리카드"></label>
+    <label class="f"><span>한도</span><input class="amt" data-k="limit" data-num value="${fmtInt(d.limit)}"></label><label class="f"><span>월 통합 혜택 한도 <span class="muted small">(없으면 0)</span></span><input class="amt" data-k="totalCap" data-num value="${fmtInt(d.totalCap)}"></label></div>
+    <div class="row" style="margin-top:8px"><label class="chip ${d.giftPerf ? 'on' : ''}" data-tog="giftPerf">상품권 결제도 실적 인정</label><label class="chip ${d.giftReward ? 'on' : ''}" data-tog="giftReward">상품권 결제도 적립/할인</label>
+      <span class="small sub">상테크 분류나 업종 "상품권" 결제에 적용돼요</span></div>
+    <h3 style="margin-top:16px">실적 조건 <button class="btn sm" data-addcond>＋ 조건 추가</button></h3>
+    ${d.conds.map((c, i) => `<div class="row ruleedit"><label class="f grow"><span>조건 이름</span><input data-c="${i}" data-ck="name" value="${h(c.name)}" placeholder="예: 전월 30만"></label>
+      <label class="f"><span>범위</span><select data-c="${i}" data-ck="scope">${[['all', '전체'], ['domestic', '국내'], ['overseas', '해외']].map(([k, t]) => `<option value="${k}" ${c.scope === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+      <label class="f"><span>전월 실적 금액</span><input class="amt" data-c="${i}" data-ck="amount" value="${fmtInt(c.amount)}"></label><button class="btn sm danger" data-delcond="${i}">삭제</button></div>`).join('') || '<p class="small muted">없음</p>'}
+    <h3 style="margin-top:16px">혜택 규칙 <button class="btn sm" data-addrule>＋ 규칙 추가</button></h3>
+    ${d.rules.map((r, i) => {
+      const opts = r.targetKind === 'method' ? METHODS.map(x => [x, x]) : r.targetKind === 'industry' ? inds.map(x => [x, x]) : r.targetKind === 'merchant' ? list('merchant').map(x => [x.id, x.name]) : [];
+      return `<div class="ruleedit"><div class="row">
+      <label class="f grow"><span>규칙 이름</span><input data-r="${i}" data-rk="name" value="${h(r.name)}" placeholder="예: 간편결제 추가적립"></label>
+      <label class="f"><span>대상</span><select data-r="${i}" data-rk="targetKind">${[['all', '전체 결제'], ['method', '결제방식'], ['industry', '업종'], ['merchant', '특정 구매처']].map(([k, t]) => `<option value="${k}" ${r.targetKind === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+      <label class="f"><span>혜택</span><select data-r="${i}" data-rk="benefitType">${[['pointPct', '% 적립'], ['discountPct', '% 할인'], ['fixed', '정액 할인(원)']].map(([k, t]) => `<option value="${k}" ${r.benefitType === k ? 'selected' : ''}>${t}</option>`).join('')}</select></label>
+      <label class="f" style="max-width:110px"><span>${r.benefitType === 'fixed' ? '금액' : '%'}</span><input data-r="${i}" data-rk="value" value="${h(r.value)}" inputmode="decimal"></label></div>
+      ${opts.length ? `<div class="chips" style="margin-top:8px">${opts.map(([v, t]) => `<span class="chip ${(r.targetValues || []).includes(v) ? 'on' : ''}" data-tv="${i}" data-v="${h(v)}">${h(t)}</span>`).join('')}</div>` : ''}
+      <div class="row" style="margin-top:8px">
+      <label class="f"><span>필요 실적 조건</span><select data-r="${i}" data-rk="requireCond"><option value="">없음</option>${d.conds.map(c => `<option value="${c.id}" ${r.requireCond === c.id ? 'selected' : ''}>${h(c.name || won(c.amount))}</option>`).join('')}</select></label>
+      <label class="f"><span>건당 최소 결제액</span><input class="amt" data-r="${i}" data-rk="minPerTx" value="${fmtInt(r.minPerTx)}"></label>
+      <label class="f"><span>월 혜택 한도(원) <span class="muted small">0=없음</span></span><input class="amt" data-r="${i}" data-rk="cap" value="${fmtInt(r.cap)}"></label>
+      <label class="chip ${r.stack !== false ? 'on' : ''}" data-stack="${i}">다른 혜택과 중복 적용</label>
+      <button class="btn sm danger" data-delrule="${i}">삭제</button></div></div>`;
+    }).join('') || '<p class="small muted">없음</p>'}
+    <div class="hint">예) 기본 0.8% 적립 → 대상 "전체", 0.8 · 간편결제 3% 추가 → 대상 "결제방식"에서 네이버페이·카카오페이·페이코 선택, 3, 중복 적용 켜기 → 합쳐서 3.8%로 계산돼요.</div>`;
+  const box = openModal(mhd(card ? '카드 편집' : '카드 추가') + `<div data-body></div><div class="mft">${card ? '<button class="btn danger" data-delcard style="margin-right:auto">카드 삭제</button>' : ''}<button class="btn" data-close>취소</button><button class="btn pri" data-ok>저장</button></div>`, { wide: true });
+  const sync = () => {
+    $$('[data-k]', box).forEach(el => d[el.dataset.k] = el.dataset.num !== undefined ? num(el.value) : el.value);
+    $$('[data-ck]', box).forEach(el => { const c = d.conds[+el.dataset.c]; c[el.dataset.ck] = el.dataset.ck === 'amount' ? num(el.value) : el.value; });
+    $$('[data-rk]', box).forEach(el => { const r = d.rules[+el.dataset.r]; const k = el.dataset.rk; r[k] = ['minPerTx', 'cap'].includes(k) ? num(el.value) : k === 'value' ? (parseFloat(el.value) || 0) : el.value; });
+  };
+  const draw = () => {
+    $('[data-body]', box).innerHTML = body(); bindAmount(box);
+    $$('[data-tog]', box).forEach(el => el.onclick = () => { sync(); d[el.dataset.tog] = !d[el.dataset.tog]; draw(); });
+    $('[data-addcond]', box).onclick = () => { sync(); d.conds.push({ id: uid(), name: '', scope: 'all', amount: 300000 }); draw(); };
+    $('[data-addrule]', box).onclick = () => { sync(); d.rules.push({ id: uid(), name: '', targetKind: 'all', targetValues: [], benefitType: 'pointPct', value: 0, requireCond: d.conds[0]?.id || '', minPerTx: 0, cap: 0, stack: true }); draw(); };
+    $$('[data-delcond]', box).forEach(b => b.onclick = () => { sync(); const c = d.conds.splice(+b.dataset.delcond, 1)[0]; d.rules.forEach(r => { if (r.requireCond === c.id) r.requireCond = ''; }); draw(); });
+    $$('[data-delrule]', box).forEach(b => b.onclick = () => { sync(); d.rules.splice(+b.dataset.delrule, 1); draw(); });
+    $$('[data-stack]', box).forEach(b => b.onclick = () => { sync(); const r = d.rules[+b.dataset.stack]; r.stack = r.stack === false; draw(); });
+    $$('[data-tv]', box).forEach(b => b.onclick = () => { sync(); const r = d.rules[+b.dataset.tv]; const v = b.dataset.v; r.targetValues = (r.targetValues || []).includes(v) ? r.targetValues.filter(x => x !== v) : [...(r.targetValues || []), v]; draw(); });
+    $$('[data-rk=targetKind]', box).forEach(s => s.onchange = () => { sync(); d.rules[+s.dataset.r].targetValues = []; draw(); });
+    $$('[data-rk=benefitType]', box).forEach(s => s.onchange = () => { sync(); draw(); });
+  };
+  draw();
+  $('[data-ok]', box).onclick = async () => { sync(); if (!d.name.trim()) return toast('카드 이름을 입력하세요'); await save(Object.assign(card || {}, d)); closeModal(); render(); toast('카드 저장됨'); };
+  const dc = $('[data-delcard]', box); if (dc) dc.onclick = async () => { if (!confirmBox('카드를 삭제할까요? 이 카드로 입력한 지출 내역은 남아요.')) return; await remove(card.id); closeModal(); render(); };
+}
+async function addSampleCards() {
+  const c1 = uid(), c2 = uid();
+  await saveMany([
+    { id: uid(), type: 'card', name: '와우리', issuer: '우리카드', limit: 0, giftPerf: false, giftReward: false, totalCap: 0, order: 0, conds: [{ id: c1, name: '전월 30만', scope: 'all', amount: 300000 }],
+      rules: [{ id: uid(), name: '기본 적립', targetKind: 'all', targetValues: [], benefitType: 'pointPct', value: 0.8, requireCond: c1, minPerTx: 0, cap: 0, stack: true },
+        { id: uid(), name: '간편결제 추가 적립', targetKind: 'method', targetValues: ['네이버페이', '카카오페이', '페이코'], benefitType: 'pointPct', value: 3, requireCond: c1, minPerTx: 0, cap: 0, stack: true }] },
+    { id: uid(), type: 'card', name: '우리 디어트레블러', issuer: '우리카드', limit: 0, giftPerf: false, giftReward: false, totalCap: 0, order: 1, conds: [{ id: c2, name: '전월 해외 30만', scope: 'overseas', amount: 300000 }],
+      rules: [{ id: uid(), name: '100만 이상 단일결제 5%', targetKind: 'all', targetValues: [], benefitType: 'pointPct', value: 5, requireCond: c2, minPerTx: 1000000, cap: 100000, stack: true }] }
+  ]);
+  toast('예시 카드 2장을 넣었어요. 실제 조건에 맞게 [편집]으로 고쳐 주세요.'); render();
+}
+function calcDialog() {
+  const inds = settings().industries;
+  openModal(mhd('🧮 어느 카드로 결제할까?') + `
+    <div class="row"><label class="f grow"><span>구매처 <span class="muted small">(고르면 업종 자동)</span></span><select name="mer"><option value="">선택 안 함</option>${merchants().map(m => `<option value="${m.id}">${h(m.name)}</option>`).join('')}</select></label>
+    <label class="f grow"><span>업종</span><select name="ind">${inds.map(i => `<option>${h(i)}</option>`).join('')}</select></label>
+    <label class="f"><span>금액</span><input class="amt" name="amt" inputmode="numeric" value="100,000"></label></div>
+    <div class="row" style="margin-top:8px"><span class="small sub">쓸 수 있는 결제방식:</span>${METHODS.map(m => `<label class="chip on" data-m="${m}">${m}</label>`).join('')}<label class="chip" data-gift>상품권 구매</label></div>
+    <div data-out style="margin-top:14px"></div>`, {
+    wide: true, mount: (box) => {
+      bindAmount(box);
+      const methods = new Set(METHODS); let gift = false;
+      const run = () => {
+        const amount = num($('[name=amt]', box).value); const merchantId = $('[name=mer]', box).value; const industry = $('[name=ind]', box).value;
+        const m = thisMonth(); const res = [];
+        cards().forEach(c => {
+          const calc = cardMonthCalc(c, m);
+          [...methods].forEach(method => {
+            const st = { used: { ...calc.state.used }, total: calc.state.total };
+            const r = applyTx(c, calc.rules, st, { amount, method, industry, merchantId, gift }, false);
+            const notes = [];
+            (c.conds || []).forEach(cd => {
+              if (!condMet(c, cd, m)) notes.push(`<span class="bad">${h(cd.name || '조건')} 전월 미충족 → 이번 달 혜택 없음</span>`);
+              const counts = !(gift && !c.giftPerf) && (cd.scope === 'all' || (cd.scope === 'overseas') === OVERSEAS.includes(industry));
+              const cur = perf(c, m, cd.scope), goal = num(cd.amount);
+              if (cur < goal && counts) notes.push(amount >= goal - cur ? `<span class="good">이 결제로 "${h(cd.name || '실적')}" 달성 → 다음 달 혜택 확보</span>` : `다음 달 실적까지 ${won(goal - cur - amount)} 남음`);
+            });
+            r.parts.forEach(p => { if (num(p.r.cap)) { const left = num(p.r.cap) - (calc.state.used[p.r.id] || 0); if (rawBenefit(p.r, amount) > left) notes.push(`<span class="warnc">${h(p.r.name || '혜택')} 한도 부족 (남은 ${won(left)})</span>`); } });
+            if (gift && !c.giftReward) notes.push('상품권은 적립 제외');
+            res.push({ c, method, b: r.total, parts: r.parts, notes });
+          });
+        });
+        // 카드마다 가장 좋은 결제방식만 남기고, 같은 혜택인 방식은 묶어서 표시
+        const best = [];
+        cards().forEach(c => {
+          const mine = res.filter(x => x.c === c).sort((a, b) => b.b - a.b); if (!mine.length) return;
+          const top = mine[0]; top.methodLabel = mine.filter(x => x.b === top.b).map(x => x.method).join(' · '); best.push(top);
+        });
+        best.sort((a, b) => b.b - a.b);
+        $('[data-out]', box).innerHTML = best.length ? `<div class="tablewrap" style="max-height:50vh"><table><thead><tr><th>순위</th><th>카드</th><th>결제방식</th><th class="n">예상 혜택</th><th class="n">혜택률</th><th>참고</th></tr></thead><tbody>${best.map((x, i) => `<tr class="${i === 0 && x.b > 0 ? 'sel' : ''}"><td>${i + 1}</td><td><b>${h(x.c.name)}</b></td><td>${x.methodLabel}</td><td class="n">${won(x.b)}</td><td class="n">${amount ? (x.b / amount * 100).toFixed(2) : 0}%</td><td class="small">${x.parts.filter(p => p.b > 0).map(p => h(p.r.name || '혜택') + ' ' + won(p.b)).join(' + ')}${x.notes.length ? '<br>' + x.notes.join('<br>') : ''}</td></tr>`).join('')}</tbody></table></div><p class="small sub">이번 달(${monthLabel(m)}) 입력된 내역과 남은 한도를 기준으로 한 추정치예요.</p>` : '<div class="empty">등록된 카드가 없어요</div>';
+      };
+      $('[name=mer]', box).onchange = (e) => { const mm = get(e.target.value); if (mm) $('[name=ind]', box).value = mm.industry; run(); };
+      $('[name=ind]', box).onchange = run; $('[name=amt]', box).addEventListener('input', run);
+      $$('[data-m]', box).forEach(ch => ch.onclick = () => { const m = ch.dataset.m; methods.has(m) ? methods.delete(m) : methods.add(m); ch.classList.toggle('on'); run(); });
+      $('[data-gift]', box).onclick = (e) => { gift = !gift; e.target.classList.toggle('on'); run(); };
+      run();
+    }
+  });
+}
+
+/* ---------- 5. 상테크 ---------- */
+VIEWS.sangtech = {
+  html() {
+    const m = S.stMonth; const scat = cats().filter(c => c.kind === 'sangtech').map(c => c.id);
+    const rows = list('expense').filter(e => scat.includes(e.categoryId) && (!m || ym(e.date) === m)).sort((a, b) => a.date.localeCompare(b.date));
+    let T = { pay: 0, cash: 0, cost: 0, pt: 0 }; const byCard = {};
+    const trs = rows.map(e => {
+      const pt = benefitOf(e); const pl = (e.cashout || 0) - e.amount - (e.extraCost || 0) + pt;
+      T.pay += e.amount; T.cash += e.cashout || 0; T.cost += e.extraCost || 0; T.pt += pt;
+      const k = payName(e.payId); byCard[k] = byCard[k] || { pay: 0, pl: 0, pt: 0 }; byCard[k].pay += e.amount; byCard[k].pl += pl; byCard[k].pt += pt;
+      return `<tr><td>${fmtDate(e.date)}</td><td>${h(payName(e.payId))}</td><td>${h(merchName(e))} <span class="muted small">${h(e.item)}</span></td><td class="n">${won(e.amount)}</td><td class="n">${e.cashout ? won(e.cashout) : '<span class="warnc">미입력</span>'}</td><td class="n">${won(e.extraCost)}</td><td class="n">${won(pt)}</td><td class="n ${pl >= 0 ? 'good' : 'bad'}">${won(pl)}</td><td><button class="btn sm" data-edit="${e.id}">수정</button></td></tr>`;
+    }).join('');
+    const PL = T.cash - T.pay - T.cost + T.pt;
+    return `<h1>상테크 손익</h1>
+    <div class="panel"><div class="row"><label class="f"><span>월</span><input type="month" data-sm value="${m}"></label><button class="btn" data-stall>${m ? '전체 기간' : '이번 달'}</button></div>
+    <div class="hint">손익 = 현금화 수령액 − 결제액 − 기타 비용 + 예상 포인트. 포인트는 카드 탭의 혜택 규칙으로 계산해요(카드 설정에서 "상품권 결제도 적립"이 켜진 카드만).</div></div>
+    <div class="kpis"><div class="kpi"><div class="l">카드 결제액</div><div class="v">${won(T.pay)}</div></div><div class="kpi"><div class="l">현금화 수령액</div><div class="v">${won(T.cash)}</div></div>
+    <div class="kpi"><div class="l">예상 포인트</div><div class="v">${won(T.pt)}</div></div><div class="kpi"><div class="l">순손익</div><div class="v ${PL >= 0 ? 'good' : 'bad'}">${won(PL)}</div></div></div>
+    <div class="panel"><h2>카드별</h2>${Object.keys(byCard).length ? `<table><thead><tr><th>카드</th><th class="n">결제액</th><th class="n">예상 포인트</th><th class="n">손익</th></tr></thead><tbody>${Object.entries(byCard).map(([k, v]) => `<tr><td>${h(k)}</td><td class="n">${won(v.pay)}</td><td class="n">${won(v.pt)}</td><td class="n ${v.pl >= 0 ? 'good' : 'bad'}">${won(v.pl)}</td></tr>`).join('')}</tbody></table>` : '<div class="empty">없음</div>'}</div>
+    <div class="panel"><h2>건별</h2>${rows.length ? `<div class="tablewrap"><table><thead><tr><th>날짜</th><th>카드</th><th>구매처</th><th class="n">결제액</th><th class="n">수령액</th><th class="n">기타 비용</th><th class="n">포인트</th><th class="n">손익</th><th></th></tr></thead><tbody>${trs}</tbody></table></div>` : '<div class="empty">상테크 내역이 없어요</div>'}</div>`;
+  },
+  mount(root) {
+    $('[data-sm]', root).onchange = (e) => { S.stMonth = e.target.value; render(); };
+    $('[data-stall]', root).onclick = () => { S.stMonth = S.stMonth ? '' : thisMonth(); render(); };
+    bindRowActions(root);
+  }
+};
+
+/* ---------- 6. 요약 ---------- */
+VIEWS.summary = {
+  html() {
+    const m = S.sumMonth; const ex = list('expense').filter(e => ym(e.date) === m);
+    const life = cats().find(c => c.kind === 'life');
+    const lifeOut = ex.filter(e => life && e.categoryId === life.id).reduce((s, e) => s + e.amount, 0);
+    const inc = list('income').filter(i => ym(i.date) === m).reduce((s, i) => s + i.amount, 0);
+    const byCat = cats().map(c => ({ c, s: ex.filter(e => e.categoryId === c.id).reduce((a, e) => a + e.amount, 0) })).filter(x => x.s);
+    const max = Math.max(1, ...byCat.map(x => x.s));
+    const outstanding = bills().reduce((s, b) => s + Math.max(0, billTotal(b) - billPaid(b)), 0);
+    const bm = billMap(); const unb = list('expense').filter(e => isBillCat(e.categoryId) && !bm.has(e.id)).reduce((s, e) => s + e.amount, 0);
+    const cardRows = cards().map(c => { const used = cardExpenses(c.id, m).reduce((s, e) => s + e.amount, 0); const est = cardMonthCalc(c, m).state.total; const act = S.items.get(`actual_${c.id}_${m}`); return `<tr><td>${h(c.name)}</td><td class="n">${won(used)}</td><td class="n">${won(est)}</td><td class="n">${act && !act.deleted && act.amount ? won(act.amount) : '<span class="muted">-</span>'}</td></tr>`; }).join('');
+    // 12개월 추이
+    const months = Array.from({ length: 6 }, (_, i) => addMonth(m, i - 5));
+    const trend = months.map(mm => ({ mm, inc: list('income').filter(i => ym(i.date) === mm).reduce((s, i) => s + i.amount, 0), out: list('expense').filter(e => life && e.categoryId === life.id && ym(e.date) === mm).reduce((s, e) => s + e.amount, 0) }));
+    const tmax = Math.max(1, ...trend.flatMap(t => [t.inc, t.out]));
+    return `<h1>요약</h1>
+    <div class="panel"><label class="f" style="max-width:200px"><span>월</span><input type="month" data-sum value="${m}"></label></div>
+    <div class="kpis"><div class="kpi"><div class="l">내 생활 수입</div><div class="v good">${won(inc)}</div></div><div class="kpi"><div class="l">내 생활 지출</div><div class="v">${won(lifeOut)}</div></div>
+    <div class="kpi"><div class="l">내 생활 차액</div><div class="v ${inc - lifeOut >= 0 ? 'good' : 'bad'}">${won(inc - lifeOut)}</div></div>
+    <div class="kpi"><div class="l">받아야 할 돈 (청구서)</div><div class="v bad">${won(outstanding)}</div></div><div class="kpi"><div class="l">아직 청구 안 한 돈</div><div class="v warnc">${won(unb)}</div></div></div>
+    <div class="panel"><h2>${monthLabel(m)} 분류별 지출</h2>${byCat.length ? byCat.map(x => `<div style="display:grid;grid-template-columns:120px 1fr 110px;gap:10px;align-items:center;margin:6px 0"><span>${h(x.c.name)}</span><div class="bar" style="height:12px"><i style="width:${x.s / max * 100}%"></i></div><span class="n" style="text-align:right">${won(x.s)}</span></div>`).join('') : '<div class="empty">지출 없음</div>'}</div>
+    <div class="panel"><h2>내 생활 최근 6개월</h2>${trend.map(t => `<div style="display:grid;grid-template-columns:80px 1fr 110px;gap:10px;align-items:center;margin:4px 0"><span class="small">${monthLabel(t.mm).slice(2)}</span><div><div class="bar" style="height:7px"><i style="width:${t.inc / tmax * 100}%;background:var(--good)"></i></div><div class="bar" style="height:7px"><i style="width:${t.out / tmax * 100}%;background:#98a2b3"></i></div></div><span class="small" style="text-align:right">+${won(t.inc)}<br>−${won(t.out)}</span></div>`).join('')}<p class="small sub">초록: 수입 · 회색: 지출</p></div>
+    <div class="panel"><h2>${monthLabel(m)} 카드별</h2>${cardRows ? `<table><thead><tr><th>카드</th><th class="n">사용액</th><th class="n">예상 혜택</th><th class="n">실제 적립</th></tr></thead><tbody>${cardRows}</tbody></table>` : '<div class="empty">카드 없음</div>'}</div>`;
+  },
+  mount(root) { $('[data-sum]', root).onchange = (e) => { S.sumMonth = e.target.value || thisMonth(); render(); }; }
+};
+
+/* ---------- 7. 설정 ---------- */
+VIEWS.settings = {
+  html() {
+    const st = settings();
+    return `<h1>설정</h1>
+    <div class="panel"><h2>기본 정보 <span class="small sub">(청구서에 인쇄돼요)</span></h2>
+      <div class="row"><label class="f grow"><span>내 이름</span><input data-s="ownerName" value="${h(st.ownerName)}"></label><label class="f grow"><span>연락처</span><input data-s="ownerPhone" value="${h(st.ownerPhone)}"></label></div>
+      <div class="row" style="margin-top:8px"><label class="f"><span>은행</span><input data-s="bank" value="${h(st.bank)}"></label><label class="f grow"><span>계좌번호</span><input data-s="account" value="${h(st.account)}"></label><label class="f"><span>예금주</span><input data-s="holder" value="${h(st.holder)}"></label></div>
+      <label class="f" style="margin-top:8px"><span>청구서 하단 문구</span><input data-s="billNote" value="${h(st.billNote)}"></label>
+      <div style="margin-top:10px;text-align:right"><button class="btn pri" data-savebasic>저장</button></div></div>
+    <div class="panel"><h2>분류 <button class="btn sm" data-addcat>＋ 추가</button></h2><ul class="listedit">${cats().map((c, i, a) => `<li>
+      <button class="btn sm" data-up="${c.id}" ${i ? '' : 'disabled'}>↑</button><button class="btn sm" data-down="${c.id}" ${i < a.length - 1 ? '' : 'disabled'}>↓</button>
+      <input value="${h(c.name)}" data-cname="${c.id}" style="flex:1">
+      <select data-ckind="${c.id}">${[['bill', '청구 대상'], ['life', '내 생활'], ['sangtech', '상테크'], ['other', '기타']].map(([k, t]) => `<option value="${k}" ${c.kind === k ? 'selected' : ''}>${t}</option>`).join('')}</select>
+      ${c.kind === 'bill' ? `<input value="${h(c.recipient || '')}" data-crec="${c.id}" placeholder="받는 분 (청구서용)" style="width:150px">` : ''}
+      <button class="btn sm danger" data-cdel="${c.id}">삭제</button></li>`).join('')}</ul></div>
+    <div class="panel"><h2>구매처 <button class="btn sm" data-addmer>＋ 추가</button></h2><div class="tablewrap" style="max-height:40vh"><table><thead><tr><th>이름</th><th>업종</th><th></th></tr></thead><tbody>
+      ${list('merchant').sort((a, b) => a.name.localeCompare(b.name, 'ko')).map(m => `<tr><td><input value="${h(m.name)}" data-mname="${m.id}"></td><td><select data-mind="${m.id}">${st.industries.map(i => `<option ${i === m.industry ? 'selected' : ''}>${h(i)}</option>`).join('')}</select></td><td><button class="btn sm danger" data-mdel="${m.id}">삭제</button></td></tr>`).join('')}
+    </tbody></table></div></div>
+    <div class="panel"><h2>업종 <button class="btn sm" data-addind>＋ 추가</button></h2><div class="chips">${st.industries.map(i => `<span class="chip">${h(i)} <button class="btn link sm" data-idel="${h(i)}">✕</button></span>`).join('')}</div>
+      <p class="small sub">"해외 오프라인"·"해외 온라인"은 해외 실적에, "상품권"은 상테크 계산에 쓰여요.</p></div>
+    <div class="panel"><h2>구글 드라이브 동기화</h2>
+      <label class="f"><span>구글 OAuth 클라이언트 ID <span class="muted small">(설치 안내서 3단계에서 발급)</span></span><input data-cid value="${h(localStorage.getItem('gg_clientid') || '')}" placeholder="xxxxxxxx.apps.googleusercontent.com"></label>
+      <div class="row" style="margin-top:10px"><button class="btn pri" data-sync>🔄 지금 동기화</button><span class="sub small" id="syncmsg"></span></div>
+      <p class="small sub">데이터는 이 기기 안에 저장되고, 동기화하면 내 구글 드라이브의 숨김 앱 폴더를 거쳐 다른 기기와 맞춰져요. 같은 항목을 양쪽에서 고쳤다면 더 나중에 고친 쪽이 남아요.</p></div>
+    <div class="panel"><h2>내보내기·백업</h2><div class="toolbar"><button class="btn" data-csv="expense">지출 CSV (엑셀)</button><button class="btn" data-csv="income">수입 CSV</button><button class="btn" data-csv="bill">청구서 CSV</button>
+      <button class="btn" data-backup>전체 백업 파일 저장 (영수증 포함)</button><label class="btn">백업 불러오기<input type="file" accept=".json" data-restore hidden></label></div>
+      <p class="small sub">CSV는 엑셀에서 바로 열려요. 백업 불러오기는 현재 데이터와 합쳐져요(같은 항목은 더 최근 것으로).</p></div>`;
+  },
+  mount(root) {
+    const st = settings();
+    $('[data-savebasic]', root).onclick = async () => { $$('[data-s]', root).forEach(i => st[i.dataset.s] = i.value.trim()); await save(st); toast('저장됨'); };
+    $('[data-addcat]', root).onclick = async () => { if (await newCategory()) render(); };
+    const reorder = async (id, d) => { const a = cats(); const i = a.findIndex(c => c.id === id); const j = i + d; if (j < 0 || j >= a.length) return; [a[i], a[j]] = [a[j], a[i]]; a.forEach((c, k) => c.order = k); await saveMany(a); render(); };
+    $$('[data-up]', root).forEach(b => b.onclick = () => reorder(b.dataset.up, -1));
+    $$('[data-down]', root).forEach(b => b.onclick = () => reorder(b.dataset.down, 1));
+    $$('[data-cname]', root).forEach(i => i.onchange = async () => { const c = get(i.dataset.cname); c.name = i.value.trim() || c.name; await save(c); toast('분류 이름 변경'); });
+    $$('[data-ckind]', root).forEach(i => i.onchange = async () => { const c = get(i.dataset.ckind); c.kind = i.value; await save(c); render(); });
+    $$('[data-crec]', root).forEach(i => i.onchange = async () => { const c = get(i.dataset.crec); c.recipient = i.value.trim(); await save(c); toast('받는 분 저장'); });
+    $$('[data-cdel]', root).forEach(b => b.onclick = async () => { const n = list('expense').filter(e => e.categoryId === b.dataset.cdel).length; if (n) return toast(`이 분류로 입력된 지출이 ${n}건 있어 삭제할 수 없어요. 이름을 바꾸거나 지출 분류를 먼저 바꾸세요.`); if (!confirmBox('분류를 삭제할까요?')) return; await remove(b.dataset.cdel); render(); });
+    $('[data-addmer]', root).onclick = async () => { if (await newMerchantDialog()) render(); };
+    $$('[data-mname]', root).forEach(i => i.onchange = async () => { const m = get(i.dataset.mname); m.name = i.value.trim() || m.name; await save(m); toast('구매처 저장'); });
+    $$('[data-mind]', root).forEach(i => i.onchange = async () => { const m = get(i.dataset.mind); m.industry = i.value; await save(m); toast('업종 변경'); });
+    $$('[data-mdel]', root).forEach(b => b.onclick = async () => { if (!confirmBox('구매처를 삭제할까요? 이미 입력한 내역에는 이름이 그대로 남아요.')) return; await remove(b.dataset.mdel); render(); });
+    $('[data-addind]', root).onclick = async () => { const n = prompt('새 업종 이름'); if (!n || !n.trim()) return; if (!st.industries.includes(n.trim())) st.industries.push(n.trim()); await save(st); render(); };
+    $$('[data-idel]', root).forEach(b => b.onclick = async () => { const n = b.dataset.idel; if (list('merchant').some(m => m.industry === n)) return toast('이 업종을 쓰는 구매처가 있어요'); st.industries = st.industries.filter(x => x !== n); await save(st); render(); });
+    $('[data-cid]', root).onchange = (e) => localStorage.setItem('gg_clientid', e.target.value.trim());
+    if (navigator.onLine && localStorage.getItem('gg_clientid')) loadGIS().catch(() => { });   // 로그인 창이 막히지 않도록 미리 불러오기
+    $('[data-sync]', root).onclick = () => { localStorage.setItem('gg_clientid', $('[data-cid]', root).value.trim()); runSync(); };
+    $$('[data-csv]', root).forEach(b => b.onclick = () => exportCSV(b.dataset.csv));
+    $('[data-backup]', root).onclick = exportBackup;
+    $('[data-restore]', root).onchange = (e) => importBackup(e.target.files[0]);
+  }
+};
+
+/* ---------- 내보내기 ---------- */
+function download(name, blob) { const a = document.createElement('a'); a.href = URL.createObjectURL(blob); a.download = name; document.body.appendChild(a); a.click(); setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 500); }
+function csv(rows) { return '﻿' + rows.map(r => r.map(v => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n'); }
+function exportCSV(kind) {
+  const d = today(); let rows;
+  if (kind === 'expense') { const bm = billMap(), rm = receiptMap(); rows = [['날짜', '분류', '결제수단', '결제방식', '구매처', '업종', '품목', '금액', '메모', '영수증', '청구서', '상테크 수령액', '상테크 기타비용', '예상 혜택']]; _benefitCache = null; expenses().slice().reverse().forEach(e => rows.push([e.date, catName(e.categoryId), payName(e.payId), e.method, merchName(e), industryOf(e), e.item, e.amount, e.memo, (rm.get(e.id) || []).length ? '있음' : '없음', bm.get(e.id)?.title || '', e.cashout || '', e.extraCost || '', benefitOf(e) || ''])); }
+  if (kind === 'income') { rows = [['날짜', '내용', '금액', '메모']]; list('income').sort((a, b) => a.date.localeCompare(b.date)).forEach(i => rows.push([i.date, i.source, i.amount, i.memo])); }
+  if (kind === 'bill') { rows = [['발행일', '건명', '종류', '분류', '받는 분', '건수', '청구액', '받은 금액', '남은 금액', '상태']]; bills().forEach(b => rows.push([b.issued, b.title, b.kind === 'topic' ? '주제별' : '월별', catName(b.categoryId), b.recipient, b.expenseIds.length, billTotal(b), billPaid(b), billTotal(b) - billPaid(b), billStatus(b)[0]])); }
+  download(`정산가계부_${{ expense: '지출', income: '수입', bill: '청구서' }[kind]}_${d}.csv`, new Blob([csv(rows)], { type: 'text/csv;charset=utf-8' }));
+}
+const blobToB64 = (b) => new Promise(r => { const fr = new FileReader(); fr.onload = () => r(fr.result); fr.readAsDataURL(b); });
+async function exportBackup() {
+  toast('백업 파일 만드는 중…');
+  const blobs = {}; for (const r of list('receipt')) { const b = await getBlob(r.id); if (b) blobs[r.id] = await blobToB64(b); }
+  download(`정산가계부_백업_${today()}.json`, new Blob([JSON.stringify({ app: 'jeongsan-gagyebu', v: 1, at: Date.now(), items: [...S.items.values()], blobs })], { type: 'application/json' }));
+}
+async function importBackup(file) {
+  if (!file) return;
+  try {
+    const j = JSON.parse(await file.text()); if (j.app !== 'jeongsan-gagyebu') throw new Error('이 앱의 백업 파일이 아니에요');
+    const n = await mergeItems(j.items || []);
+    for (const [id, d] of Object.entries(j.blobs || {})) { if (!(await getBlob(id))) await putBlob(id, await (await fetch(d)).blob()); }
+    toast(`불러오기 완료 (${n}개 항목 반영)`); render();
+  } catch (e) { toast('불러오기 실패: ' + e.message); }
+}
+async function mergeItems(remote) {
+  const upd = remote.filter(r => { const l = S.items.get(r.id); return !l || (r.updatedAt || 0) > (l.updatedAt || 0); });
+  if (upd.length) await tx('items', 'readwrite', st => upd.forEach(i => { S.items.set(i.id, i); st.put(i); }));
+  return upd.length;
+}
+
+/* =========================================================
+   구글 드라이브 동기화 (appDataFolder)
+   ========================================================= */
+const SCOPE = 'https://www.googleapis.com/auth/drive.appdata';
+const API = 'https://www.googleapis.com/drive/v3/files';
+const UP = 'https://www.googleapis.com/upload/drive/v3/files';
+let gToken = null, gExp = 0, syncing = false;
+function loadGIS() {
+  return new Promise((res, rej) => {
+    if (window.google?.accounts?.oauth2) return res();
+    const s = document.createElement('script'); s.src = 'https://accounts.google.com/gsi/client'; s.async = true;
+    s.onload = () => res(); s.onerror = () => rej(new Error('구글 로그인을 불러오지 못했어요. 인터넷 연결을 확인하세요.')); document.head.appendChild(s);
+  });
+}
+async function getToken() {
+  if (gToken && Date.now() < gExp - 60000) return gToken;
+  const cid = localStorage.getItem('gg_clientid'); if (!cid) throw new Error('설정에서 구글 클라이언트 ID를 먼저 입력하세요.');
+  await loadGIS();
+  return new Promise((res, rej) => {
+    const tc = google.accounts.oauth2.initTokenClient({
+      client_id: cid, scope: SCOPE,
+      callback: (r) => { if (r.error) return rej(new Error('구글 인증 실패: ' + r.error)); gToken = r.access_token; gExp = Date.now() + (r.expires_in || 3600) * 1000; localStorage.setItem('gg_consented', '1'); res(gToken); },
+      error_callback: (e) => rej(new Error('구글 로그인 창이 닫혔거나 차단됐어요 (' + (e?.type || '') + ')'))
+    });
+    tc.requestAccessToken({ prompt: localStorage.getItem('gg_consented') ? '' : 'consent' });
+  });
+}
+async function gfetch(url, opts = {}) {
+  const t = await getToken();
+  const r = await fetch(url, { ...opts, headers: { ...(opts.headers || {}), Authorization: 'Bearer ' + t } });
+  if (r.status === 401) { gToken = null; throw new Error('구글 인증이 만료됐어요. 다시 동기화를 눌러 주세요.'); }
+  if (!r.ok) throw new Error(`구글 드라이브 오류 ${r.status}: ${(await r.text()).slice(0, 200)}`);
+  return r;
+}
+async function listRemote() {
+  let files = [], pageToken = '';
+  do {
+    const u = new URL(API); u.searchParams.set('spaces', 'appDataFolder'); u.searchParams.set('fields', 'nextPageToken,files(id,name)'); u.searchParams.set('pageSize', '1000'); if (pageToken) u.searchParams.set('pageToken', pageToken);
+    const j = await (await gfetch(u)).json(); files = files.concat(j.files || []); pageToken = j.nextPageToken;
+  } while (pageToken);
+  return files;
+}
+async function uploadNew(name, blob) {
+  const fd = new FormData(); fd.append('metadata', new Blob([JSON.stringify({ name, parents: ['appDataFolder'] })], { type: 'application/json' })); fd.append('file', blob);
+  return (await (await gfetch(UP + '?uploadType=multipart&fields=id', { method: 'POST', body: fd })).json()).id;
+}
+async function runSync() {
+  if (syncing) return; syncing = true;
+  const msg = (t) => { const el = $('#syncmsg'); if (el) el.textContent = t; };
+  try {
+    msg('구글 로그인 확인 중…'); await getToken();
+    msg('드라이브 확인 중…'); const files = await listRemote(); const byName = new Map(files.map(f => [f.name, f]));
+    const dataFile = byName.get('data.json');
+    let pulled = 0;
+    if (dataFile) { msg('받아오는 중…'); const remote = await (await gfetch(`${API}/${dataFile.id}?alt=media`)).json(); pulled = await mergeItems(remote.items || []); }
+    msg('올리는 중…');
+    const body = new Blob([JSON.stringify({ app: 'jeongsan-gagyebu', at: Date.now(), items: [...S.items.values()] })], { type: 'application/json' });
+    if (dataFile) await gfetch(`${UP}/${dataFile.id}?uploadType=media`, { method: 'PATCH', body, headers: { 'Content-Type': 'application/json' } });
+    else await uploadNew('data.json', body);
+    msg('영수증 파일 맞추는 중…');
+    let up = 0, down = 0;
+    for (const r of [...S.items.values()].filter(i => i.type === 'receipt')) {
+      const rf = byName.get('r_' + r.id);
+      if (r.deleted) { if (rf) await gfetch(`${API}/${rf.id}`, { method: 'DELETE' }).catch(() => { }); await delBlob(r.id); continue; }
+      const local = await getBlob(r.id);
+      if (local && !rf) { await uploadNew('r_' + r.id, local); up++; }
+      else if (!local && rf) { const b = await (await gfetch(`${API}/${rf.id}?alt=media`)).blob(); await putBlob(r.id, b); down++; }
+    }
+    localStorage.setItem('gg_lastsync', Date.now()); localStorage.removeItem('gg_dirty');
+    toast(`동기화 완료 · 받은 변경 ${pulled}개${up || down ? ` · 영수증 ↑${up} ↓${down}` : ''}`);
+    render();
+  } catch (e) { msg(e.message); toast(e.message); }
+  finally { syncing = false; }
+}
+
+/* =========================================================
+   시작
+   ========================================================= */
+(async function start() {
+  document.body.insertAdjacentHTML('beforeend', '<div class="toast"></div>');
+  try { idb = await openDB(); } catch (e) { document.body.innerHTML = '<p style="padding:20px">저장소를 열 수 없어요. 브라우저의 시크릿 모드가 아닌지 확인하세요.</p>'; return; }
+  await loadAll(); await seed();
+  if (navigator.storage?.persist) navigator.storage.persist().catch(() => { });
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => { });
+  render();
+})();
