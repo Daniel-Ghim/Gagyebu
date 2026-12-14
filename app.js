@@ -1,4 +1,5 @@
 'use strict';
+const APP_VERSION = '2026.12.15-3';
 /* =========================================================
    정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
    ========================================================= */
@@ -291,7 +292,7 @@ function confirmBox(msg) { return window.confirm(msg); }
 
 const NAV = [['input', '✏️', '입력'], ['list', '📋', '내역'], ['bills', '🧾', '청구'], ['cards', '💳', '카드'], ['tech', '🎫', '테크'], ['events', '🎁', '이벤트'], ['summary', '📊', '요약'], ['settings', '⚙️', '설정']];
 function renderNav() {
-  $('nav.side').innerHTML = `<div class="brand">정산 가계부</div>` + NAV.map(([k, ic, t]) => `<button data-nav="${k}" class="${S.view === k ? 'on' : ''}"><span>${ic}</span><span>${t}</span></button>`).join('') + `<div class="spacer"></div><div class="sync" id="synclabel"></div>`;
+  $('nav.side').innerHTML = `<div class="brand">정산 가계부<div style="font-size:11px;font-weight:400;color:#98a2b3">버전 ${APP_VERSION}</div></div>` + NAV.map(([k, ic, t]) => `<button data-nav="${k}" class="${S.view === k ? 'on' : ''}"><span>${ic}</span><span>${t}</span></button>`).join('') + `<div class="spacer"></div><div class="sync" id="synclabel"></div>`;
   updateSyncLabel();
 }
 function updateSyncLabel() {
@@ -1443,7 +1444,7 @@ VIEWS.summary = {
 VIEWS.settings = {
   html() {
     const st = settings();
-    return `<h1>설정</h1>
+    return `<h1>설정 <span class="small sub" style="font-weight:400">· 앱 버전 ${APP_VERSION}</span></h1>
     <div class="panel"><h2>기본 정보 <span class="small sub">(청구서에 인쇄돼요)</span></h2>
       <div class="row"><label class="f grow"><span>내 이름</span><input data-s="ownerName" value="${h(st.ownerName)}"></label><label class="f grow"><span>연락처</span><input data-s="ownerPhone" value="${h(st.ownerPhone)}"></label></div>
       <div class="row" style="margin-top:8px"><label class="f"><span>은행</span><input data-s="bank" value="${h(st.bank)}"></label><label class="f grow"><span>계좌번호</span><input data-s="account" value="${h(st.account)}"></label><label class="f"><span>예금주</span><input data-s="holder" value="${h(st.holder)}"></label></div>
@@ -1756,7 +1757,7 @@ function reconcileDialog() {
   try { idb = await openDB(); } catch (e) { document.body.innerHTML = '<p style="padding:20px">저장소를 열 수 없어요. 브라우저의 시크릿 모드가 아닌지 확인하세요.</p>'; return; }
   await loadAll(); await seed();
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => { });
-  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js').catch(() => { });
+  if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => { });
   render();
   // 자동 동기화: 켤 때 · 앱으로 돌아올 때 · 인터넷이 다시 연결될 때
   setTimeout(() => autoSync('start'), 800);
