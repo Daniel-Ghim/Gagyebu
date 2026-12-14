@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2026.12.15-7';
+const APP_VERSION = '2026.12.15-9';
 /* =========================================================
    정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
    ========================================================= */
@@ -599,7 +599,7 @@ VIEWS.input = {
   html() {
     const last = JSON.parse(localStorage.getItem('gg_lastentry') || '{}');
     const base = { date: last.date || today(), categoryId: get(last.categoryId) ? last.categoryId : (get('cat_life') ? 'cat_life' : cats()[0]?.id), payId: last.payId || cards()[0]?.id || 'cash', method: '일반' };
-    const recent = S.entryMode === 'expense' ? expenses().slice(0, 12) : list('income').sort((a, b) => b.date.localeCompare(a.date)).slice(0, 12);
+    const recent = S.entryMode === 'expense' ? [] : list('income').sort((a, b) => b.date.localeCompare(a.date)).slice(0, 12);
     const overdue = events().filter(ev => evCalc(ev).status === '확인 필요');
     const ny = String(+today().slice(0, 4) + 1); const needHol = today().slice(5, 7) === '12' && !(settings().holidays || []).some(x => x.date.startsWith(ny));
     return `<h1>입력</h1>${needHol ? `<div class="hint">📅 ${ny}년 공휴일이 아직 없어요. 크림 정산일·카드 결제일 계산에 쓰여요. <button class="btn sm" data-nav="settings">설정에서 추가</button></div>` : ''}${overdue.length ? `<div class="hint" style="border-color:var(--bad);background:var(--bad-soft)">🎁 지급 예정일이 지난 이벤트가 <b>${overdue.length}건</b> 있어요: ${overdue.map(ev => h(ev.name)).join(', ')} <button class="btn sm" data-nav="events">확인하기</button></div>` : ''}
@@ -610,12 +610,28 @@ VIEWS.input = {
         <div class="row" style="margin-top:14px;justify-content:flex-end"><button class="btn pri" type="submit" style="min-width:140px">저장</button></div>
       </form>
     </div>
-    <div class="panel"><h2>최근 입력</h2>${S.entryMode === 'expense' ? expenseTable(recent, { compact: true }) : incomeTable(recent)}</div>`;
+    <div class="panel" data-recent>${S.entryMode === 'expense' ? '' : '<h2>최근 입력</h2>' + incomeTable(recent)}</div>`;
   },
   mount(root) {
     $$('[data-mode]', root).forEach(b => b.onclick = () => { S.entryMode = b.dataset.mode; render(); });
     const form = $('#entry', root);
-    if (S.entryMode === 'expense') bindExpenseForm(form);
+    if (S.entryMode === 'expense') {
+      bindExpenseForm(form);
+      // 고른 분류의 최근 입력만 보여 줌 ([전체]를 누르면 모든 분류)
+      const drawRecent = () => {
+        const cid = $('[name=categoryId]', form).value; const all = S.recentAll;
+        const from = prevMonth(thisMonth()) + '-01';   // 최근 2개월 = 지난달 1일부터 오늘까지(미래 날짜 포함)
+        const rows = expenses().filter(e => (all || e.categoryId === cid) && e.date >= from);
+        const box = $('[data-recent]', root);
+        box.innerHTML = `<div class="toolbar"><h2 style="margin:0">최근 2개월 · ${all ? '전체 분류' : h(catName(cid))} <span class="small sub" style="font-weight:400">${fmtDate(from)}~</span></h2><div class="seg" style="margin-left:auto"><button data-ra="0" class="${all ? '' : 'on'}">이 분류만</button><button data-ra="1" class="${all ? 'on' : ''}">전체</button></div></div>`
+          + (rows.length ? `${expenseTable(rows, { compact: true })}<div class="small sub" style="margin-top:6px;text-align:right">${rows.length}건 · 합계 ${won(rows.reduce((a, e) => a + e.amount, 0))}${all ? '' : ` · <a href="#" data-more>${h(catName(cid))} 전체 내역 보기 →</a>`}</div>` : `<div class="empty">최근 2개월 동안 ${all ? '' : h(catName(cid)) + ' '}내역이 없어요</div>`);
+        $$('[data-ra]', box).forEach(b => b.onclick = () => { S.recentAll = b.dataset.ra === '1'; drawRecent(); });
+        const mo = $('[data-more]', box); if (mo) mo.onclick = (ev) => { ev.preventDefault(); S.f = { month: '', cat: cid }; go('list'); };
+        bindRowActions(box);
+      };
+      $('[name=categoryId]', form).addEventListener('change', drawRecent);
+      drawRecent();
+    }
     form.addEventListener('submit', async (ev) => {
       ev.preventDefault();
       try {
