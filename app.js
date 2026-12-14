@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2026.12.15-25';
+const APP_VERSION = '2026.12.15-26';
 /* =========================================================
    정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
    ========================================================= */
@@ -102,6 +102,7 @@ async function migrate() {
     await saveMany(ch);
   }
   if (st && !st.topics) { st.topics = [...DEFAULT_TOPICS]; await save(st); }
+  { const kim = get('cat_kim'); const lotte = list('card').find(c => /올마이/.test(c.name + c.issuer)); if (kim && !kim.defaultPayId && !kim.kimPaySet && lotte) { kim.defaultPayId = lotte.id; kim.defaultMethod = '일반'; kim.kimPaySet = true; await save(kim); } }
   if (st && !st.dmV1) { const ch = [st]; list('card').forEach(c => { if (!c.defaultMethod && /와우리/.test(c.name)) { c.defaultMethod = '네이버페이'; ch.push(c); } }); st.dmV1 = true; await saveMany(ch); }
   if (st && !st.indV2) { const main = ['일반', '마트/식료품', '편의점', '온라인쇼핑', '음식점', '배달', '카페', '주유', '통신']; st.industries = [...main.filter(i => st.industries.includes(i)), ...st.industries.filter(i => !main.includes(i))]; st.indV2 = true; await save(st); }
   if (st && !st.mV2) { if (st.methods && !st.methods.includes('토스페이')) st.methods.splice(Math.min(3, st.methods.length), 0, '토스페이'); st.mV2 = true; await save(st); }
@@ -591,7 +592,7 @@ function bindExpenseForm(root) {
     let id = b.dataset.cat;
     if (id === '__tech') { tOpen = !tOpen; $('[data-catchips]', root).innerHTML = catChips(fCat.value, tOpen); bindCats(); return; }
     if (id === '__new') { const c = await newCategory(); if (!c) return; id = c.id; }
-    tOpen = false; fCat.value = id; $('[data-catchips]', root).innerHTML = catChips(id, false); bindCats();
+    tOpen = false; fCat.value = id; $('[data-catchips]', root).innerHTML = catChips(id, false); bindCats(); root._applyCatPay && root._applyCatPay();
     applyCatLayout(root); root._autoInd && root._autoInd(); fillItemList(root); fillTechRate(root); fCat.dispatchEvent(new Event('change'));
   });
   bindCats();
@@ -632,7 +633,7 @@ function bindExpenseForm(root) {
     let id = b.dataset.pay;
     if (id === '__more') { pOpen = !pOpen; $('[data-paychips]', root).innerHTML = payChips(fPay.value, pOpen); bindPays(); return; }
     if (id === '__newpay') { const p = await newPayDialog(); if (!p) return; id = p.id; }
-    pOpen = false; fPay.value = id; $('[data-paychips]', root).innerHTML = payChips(id, false); bindPays(); fPay.dispatchEvent(new Event('change'));
+    pOpen = false; fPay.value = id; delete root.dataset.catPay; if (!root.dataset.editId) localStorage.setItem('gg_ownpay', id); $('[data-paychips]', root).innerHTML = payChips(id, false); bindPays(); fPay.dispatchEvent(new Event('change'));
   });
   bindPays();
   if (!fPay.value) { const first = $('[data-pay]:not([data-pay="__more"])', root); if (first) { fPay.value = first.dataset.pay; $('[data-paychips]', root).innerHTML = payChips(fPay.value, false); bindPays(); } }
@@ -642,10 +643,22 @@ function bindExpenseForm(root) {
     $('[data-indrow]', root).style.display = get(fPay.value)?.type === 'card' ? '' : 'none';
     fillTechRate(root); formExtras(root); techPreview(root);
   });
+  /* 분류별 기본 결제수단 (예: 김윤정 청구 → 롯데 올마이쇼핑 · 일반). 다른 분류로 바꾸면 원래 결제수단으로 돌아감 */
+  const setPay = (pid, method) => {
+    fPay.value = pid; pOpen = false; $('[data-paychips]', root).innerHTML = payChips(pid, false); bindPays(); fPay.dispatchEvent(new Event('change'));
+    if (method) { const fm = $('[name=method]', root); fm.value = method; mOpen = false; $('[data-methodchips]', root).innerHTML = methodChips(method, false); bindMethods(); fm.dispatchEvent(new Event('change')); }
+  };
+  root._applyCatPay = () => {
+    if (root.dataset.editId) return;
+    const c = get(fCat.value); const dp = c?.defaultPayId && (get(c.defaultPayId) || FIXED_PAY.find(p => p.id === c.defaultPayId)) ? c.defaultPayId : '';
+    if (dp) { if (!root.dataset.catPay) root.dataset.payBefore = fPay.value; root.dataset.catPay = dp; setPay(dp, c.defaultMethod || '일반'); }
+    else if (root.dataset.catPay) { const back = root.dataset.payBefore; delete root.dataset.catPay; if (fPay.value !== back && back && (get(back) || FIXED_PAY.find(p => p.id === back))) setPay(back); }
+  };
   const upd = () => { formExtras(root); techPreview(root); };
   $$('input,select', root).forEach(el => { el.addEventListener('input', upd); el.addEventListener('change', upd); });
   upd();
   const fMt = $('[name=merchantText]', root);
+  root._applyCatPay();
   $('[data-merlist]', root).innerHTML = merchants().map(m => `<option value="${h(m.name)}">`).join('');   // 최근에 쓴 구매처부터
   fMt.addEventListener('input', () => {
     const m = findMerchant(fMt.value); const prev = fMer.value; fMer.value = m ? m.id : ''; fMer.dataset.auto = '';
@@ -724,7 +737,7 @@ function newPayDialog() {
           const it = kind === 'card'
             ? { id: uid(), type: 'card', name, issuer: $('[name=pissuer]', box).value.trim(), payDay: num($('[name=pday]', box).value) || 14, instPerf: 'full', instReward: true, limit: 0, giftPerf: false, giftReward: false, totalCap: 0, order: cards().length, conds: [], rules: [] }
             : { id: uid(), type: 'paymethod', name };
-          await save(it); toast(`결제수단 "${payName(it.id)}" 추가됨`); res(it); closeModal();
+          await save(it); toast(`결제수단 "${payName(it.id)}" 추가됨`); await migrate(); res(it); closeModal();
         };
         $('[data-ok]', box).onclick = ok;
         $('[name=pname]', box).addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); ok(); } });
@@ -823,7 +836,7 @@ VIEWS.input = {
           const dup = list('expense').find(x => x.date === e.date && x.amount === e.amount && x.payId === e.payId && (x.merchantId || '') === (e.merchantId || ''));
           if (dup && !confirmBox(`같은 날짜·결제수단·구매처·금액의 지출이 이미 있어요.\n(${fmtDate(dup.date)} ${merchName(dup)} ${won(dup.amount)}${dup.item ? ' · ' + dup.item : ''})\n그래도 저장할까요?`)) return;
           await save(e); await rememberTechRate(e);
-          localStorage.setItem('gg_lastentry', JSON.stringify({ date: e.date, categoryId: e.categoryId, payId: e.payId })); S.entryCat = e.categoryId;
+          const prevLast = JSON.parse(localStorage.getItem('gg_lastentry') || '{}'); localStorage.setItem('gg_lastentry', JSON.stringify({ date: e.date, categoryId: e.categoryId, payId: get(e.categoryId)?.defaultPayId ? (localStorage.getItem('gg_ownpay') || prevLast.payId || e.payId) : e.payId })); S.entryCat = e.categoryId;   // 분류 기본 결제수단은 '마지막 결제수단'으로 기억하지 않음
           const hit = eventHitMessage(e); toast(hit || `저장: ${catName(e.categoryId)} · ${merchName(e) !== '-' ? merchName(e) : (e.item || payName(e.payId))} ${won(e.amount)}`);
         } else {
           const i = readIncomeForm(form); await save(i);
@@ -1596,7 +1609,7 @@ function cardEditor(card) {
   };
   draw();
   box.addEventListener('input', (ev) => { if (ev.target.matches('[data-k=issuer],[data-k=name]')) { const l = $('[data-lbl]', box); if (l) l.textContent = cardLabel({ issuer: $('[data-k=issuer]', box).value, name: $('[data-k=name]', box).value }) || '-'; } });
-  $('[data-ok]', box).onclick = async () => { sync(); if (!d.name.trim()) return toast('카드명을 입력하세요'); await save(Object.assign(card || {}, d)); closeModal(); render(); toast('카드 저장됨'); };
+  $('[data-ok]', box).onclick = async () => { sync(); if (!d.name.trim()) return toast('카드명을 입력하세요'); await save(Object.assign(card || {}, d)); await migrate(); closeModal(); render(); toast('카드 저장됨'); };
   const dc = $('[data-delcard]', box); if (dc) dc.onclick = async () => { if (!confirmBox('카드를 삭제할까요? 이 카드로 입력한 지출 내역은 남아요.')) return; await remove(card.id); closeModal(); render(); };
 }
 async function addSampleCards() {
@@ -1992,7 +2005,10 @@ VIEWS.settings = {
       <input value="${h(c.name)}" data-cname="${c.id}" style="flex:1">
       <select data-ckind="${c.id}">${[['bill', '청구 대상'], ['life', '내 생활'], ['sangtech', '상테크(상품권)'], ['kream', '크림테크(되팔기)'], ['etctech', '기타테크'], ['other', '기타']].map(([k, t]) => `<option value="${k}" ${c.kind === k ? 'selected' : ''}>${t}</option>`).join('')}</select>
       ${c.kind === 'bill' ? `<input value="${h(c.recipient || '')}" data-crec="${c.id}" placeholder="받는 분 (청구서용)" style="width:150px">` : ''}
-      <button class="btn sm danger" data-cdel="${c.id}">삭제</button></li>`).join('')}</ul></div>
+      <select data-cpay="${c.id}" title="이 분류를 고르면 자동으로 선택될 결제수단"><option value="">기본 결제수단 없음</option>${[...cards(), ...otherPays()].map(p => `<option value="${p.id}" ${c.defaultPayId === p.id ? 'selected' : ''}>${h(payName(p.id))}</option>`).join('')}</select>
+      ${get(c.defaultPayId)?.type === 'card' ? `<select data-cmth="${c.id}">${methods().map(m => `<option ${m === (c.defaultMethod || '일반') ? 'selected' : ''}>${h(m)}</option>`).join('')}</select>` : ''}
+      <button class="btn sm danger" data-cdel="${c.id}">삭제</button></li>`).join('')}</ul>
+      <p class="small sub">기본 결제수단을 정해 두면, 입력할 때 그 분류를 누르는 순간 결제수단·결제 방법이 자동으로 바뀌어요. 다른 분류로 바꾸면 원래 결제수단으로 돌아가요.</p></div>
     <div class="panel"><h2>구매처 <button class="btn sm" data-addmer>＋ 추가</button></h2><div class="tablewrap" style="max-height:40vh"><table><thead><tr><th>이름</th><th>업종</th><th></th></tr></thead><tbody>
       ${list('merchant').sort((a, b) => a.name.localeCompare(b.name, 'ko')).map(m => `<tr><td><input value="${h(m.name)}" data-mname="${m.id}"></td><td><select data-mind="${m.id}">${st.industries.map(i => `<option ${i === m.industry ? 'selected' : ''}>${h(i)}</option>`).join('')}</select></td><td><button class="btn sm danger" data-mdel="${m.id}">삭제</button></td></tr>`).join('')}
     </tbody></table></div></div>
@@ -2025,6 +2041,8 @@ VIEWS.settings = {
     $$('[data-cname]', root).forEach(i => i.onchange = async () => { const c = get(i.dataset.cname); c.name = i.value.trim() || c.name; await save(c); toast('분류 이름 변경'); });
     $$('[data-ckind]', root).forEach(i => i.onchange = async () => { const c = get(i.dataset.ckind); c.kind = i.value; await save(c); render(); });
     $$('[data-crec]', root).forEach(i => i.onchange = async () => { const c = get(i.dataset.crec); c.recipient = i.value.trim(); await save(c); toast('받는 분 저장'); });
+    $$('[data-cpay]', root).forEach(i => i.onchange = async () => { const c = get(i.dataset.cpay); c.defaultPayId = i.value; if (!i.value) c.defaultMethod = ''; await save(c); toast('기본 결제수단 저장'); render(); });
+    $$('[data-cmth]', root).forEach(i => i.onchange = async () => { const c = get(i.dataset.cmth); c.defaultMethod = i.value; await save(c); toast('기본 결제 방법 저장'); });
     $$('[data-cdel]', root).forEach(b => b.onclick = async () => { const n = list('expense').filter(e => e.categoryId === b.dataset.cdel).length; if (n) return toast(`이 분류로 입력된 지출이 ${n}건 있어 삭제할 수 없어요. 이름을 바꾸거나 지출 분류를 먼저 바꾸세요.`); if (!confirmBox('분류를 삭제할까요?')) return; await remove(b.dataset.cdel); render(); });
     $('[data-addmer]', root).onclick = async () => { if (await newMerchantDialog()) render(); };
     $$('[data-mname]', root).forEach(i => i.onchange = async () => { const m = get(i.dataset.mname); m.name = i.value.trim() || m.name; await save(m); toast('구매처 저장'); });
