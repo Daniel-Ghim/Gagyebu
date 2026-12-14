@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2026.12.15-19';
+const APP_VERSION = '2026.12.15-25';
 /* =========================================================
    정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
    ========================================================= */
@@ -264,6 +264,7 @@ function cashFlow(days = 45) {
   const st = {};
   list('expense').forEach(e => { if (!e.cashout || !isTechCat(e.categoryId)) return; const sd = settleDateOf(e); if (sd < t || sd > end) return; const k = sd + (TECH_NAME[get(e.categoryId)?.kind] || '테크'); st[k] = st[k] || { date: sd, kind: k.slice(10), n: 0, v: 0 }; st[k].n++; st[k].v += e.cashout; });
   Object.values(st).forEach(x => items.push({ date: x.date, label: `🔁 ${x.kind} 정산 ${x.n}건`, in: x.v }));
+  recurs().forEach(r => { if (r.active === false) return; [thisMonth(), addMonth(thisMonth(), 1)].forEach(m => { if (m < (r.from || '0000-00')) return; const s = recurStatus(r, m); if ((s.st === 'upcoming' || s.st === 'due') && s.date >= t && s.date <= end) items.push({ date: s.date, label: `💰 ${r.name} (정기 수입)`, in: recurAmount(r) }); }); });
   events().forEach(ev => { const c = evCalc(ev); if (c.status === '지급 대기' && ev.payoutDate && ev.payoutDate <= end) items.push({ date: ev.payoutDate, label: `🎁 ${ev.name}${ev.rewardType ? ` (${ev.rewardType})` : ''}`, in: c.expected, pt: ev.rewardType !== '캐시백' }); });
   return items.sort((a, b) => a.date.localeCompare(b.date));
 }
@@ -339,10 +340,17 @@ function bindAmount(root) {
   $$(NUM_SEL, root).forEach(inp => {
     if (inp._amt) return; inp._amt = 1; const isAmt = inp.classList.contains('amt');
     inp.addEventListener('input', () => {
-      if (isExpr(inp.value)) { inp.classList.add('expr'); return; }
-      inp.classList.remove('expr');
+      const ex = isExpr(inp.value); inp.classList.toggle('expr', ex);
       if (!isAmt) return;
-      const neg = inp.value.trim().startsWith('-'); const v = inp.value.replace(/[^\d]/g, ''); inp.value = v ? (neg ? '-' : '') + Number(v).toLocaleString('ko-KR') : (neg ? '-' : '');
+      // 금액 칸: 계산식 안의 숫자마다 천 단위 쉼표 (830,000+5,000), 커서 위치는 그대로
+      const caret = inp.selectionStart ?? inp.value.length; const before = inp.value.slice(0, caret).replace(/,/g, '').length;
+      let nv;
+      if (ex) nv = inp.value.replace(/[^\d.,+\-*/()×÷\s]/g, '').replace(/[\d,]+(\.\d*)?/g, (m) => { const [i, d] = m.split('.'); const dg = i.replace(/,/g, ''); return (dg ? Number(dg).toLocaleString('ko-KR') : '') + (d !== undefined ? '.' + d : ''); });
+      else { const neg = inp.value.trim().startsWith('-'); const v = inp.value.replace(/[^\d]/g, ''); nv = v ? (neg ? '-' : '') + Number(v).toLocaleString('ko-KR') : (neg ? '-' : ''); }
+      if (nv === inp.value) return;
+      inp.value = nv;
+      let k = 0, pos = 0; while (pos < nv.length && k < before) { if (nv[pos] !== ',') k++; pos++; }
+      try { inp.setSelectionRange(pos, pos); } catch (_) { }
     });
     inp._calc = () => {
       if (!isExpr(inp.value)) return; const v = evalExpr(inp.value, !isAmt); if (v === null) return toast('계산식을 확인해 주세요');
@@ -410,6 +418,22 @@ const DEFAULT_TOPICS = ['식비·장보기', '외식·배달', '카페·간식',
 /* 구매처를 안 넣었을 때 카드 혜택 계산에 쓸 업종 */
 const TOPIC_IND = { '식비·장보기': '마트/식료품', '외식·배달': '음식점', '카페·간식': '카페', '통신·구독': '통신', '교통': '교통', '차량·주유': '주유', '생활용품': '생활용품', '건강·의료': '의료/약국' };
 const topics = () => settings()?.topics || DEFAULT_TOPICS;
+/* 결제수단 단추: [계좌이체] + 자주 쓰는 카드(입력 건수 순) PAY_MAIN장 + [그 외](나머지 카드·현금·기타 결제수단, 가나다순) */
+const PAY_MAIN = 5;
+function payChips(sel, open) {
+  const all = [...cards(), ...otherPays()]; const cnt = {}; list('expense').forEach(e => cnt[e.payId] = (cnt[e.payId] || 0) + 1);
+  const nm = (p) => p.type === 'card' ? cardLabel(p) : p.name;
+  const topCards = cards().map((c, i) => [c, i]).sort((a, b) => (cnt[b[0].id] || 0) - (cnt[a[0].id] || 0) || a[1] - b[1]).map(x => x[0]).slice(0, PAY_MAIN);
+  const transfer = all.find(p => p.id === 'transfer');
+  const main = [transfer, ...topCards].filter(Boolean);
+  const etc = all.filter(p => !main.includes(p)).sort((a, b) => nm(a).localeCompare(nm(b), 'ko'));
+  const label = (p) => p.type === 'card' ? '💳 ' + cardLabel(p) : p.name;
+  const chip = (p) => `<button type="button" class="chip ${p.id === sel ? 'on' : ''}" data-pay="${p.id}">${h(label(p))}${cnt[p.id] ? ` <span class="muted small">${cnt[p.id]}</span>` : ''}</button>`;
+  const gone = sel && !all.some(p => p.id === sel) && S.items.get(sel) ? `<button type="button" class="chip on" data-pay="${sel}">${h(payName(sel) !== '-' ? payName(sel) : (S.items.get(sel).type === 'card' ? cardLabel(S.items.get(sel)) : S.items.get(sel).name))} (삭제됨)</button>` : '';
+  const selEtc = etc.find(p => p.id === sel);
+  return gone + main.map(chip).join('') + `<button type="button" class="chip ${selEtc ? 'on' : ''}" data-pay="__more">${selEtc && !open ? '그 외: ' + h(label(selEtc)) : '그 외'} ${open ? '▴' : '▾'}</button>`
+    + (open ? `<span style="flex-basis:100%;height:0"></span>` + etc.map(chip).join('') + `<button type="button" class="chip" data-pay="__newpay">＋ 결제수단 추가</button>` : '');
+}
 function methodChips(sel, open) {
   const all = methods(); const main = all.filter(m => MAIN_METHODS.includes(m)); const etc = byRecent(all.filter(m => !MAIN_METHODS.includes(m)), recentRank('method')); const inEtc = etc.includes(sel);
   const chip = (m) => `<button type="button" class="chip ${m === sel ? 'on' : ''}" data-mth="${h(m)}">${h(m)}</button>`;
@@ -452,7 +476,7 @@ function expenseFormHTML(e) {
   <div class="row"><div class="f grow"><span>분류</span><div class="chips" data-catchips>${catChips(e.categoryId)}</div><input type="hidden" name="categoryId" value="${h(e.categoryId || '')}"></div></div>
   <div class="row" style="margin-top:10px">
     <label class="f" style="max-width:170px"><span>날짜</span><input type="date" name="date" value="${e.date || today()}" required></label>
-    <label class="f grow"><span>결제수단</span><select name="payId">${payOptions(e.payId)}</select></label>
+    <div class="f grow"><span>결제수단</span><div class="chips" data-paychips>${payChips(e.payId)}</div><input type="hidden" name="payId" value="${h(e.payId || '')}"></div>
   </div>
   <div class="row" data-method style="margin-top:10px;${isCard ? '' : 'display:none'}"><div class="f grow"><span>결제 방법</span><div class="chips" data-methodchips>${methodChips(e.method || '일반')}</div><input type="hidden" name="method" value="${h(e.method || '일반')}"></div></div>
   <div class="row" data-indrow style="margin-top:10px;${isCard ? '' : 'display:none'}"><div class="f grow"><span>업종 <span class="muted small">(카드 혜택·실적 계산용)</span></span><div class="chips" data-indchips>${indChips(industryOf(e) === '기타' && !e.industry ? '일반' : industryOf(e))}</div><input type="hidden" name="industry" value="${h(e.industry || (industryOf(e) === '기타' ? '일반' : industryOf(e)))}"></div></div>
@@ -486,7 +510,7 @@ function expenseFormHTML(e) {
     <label class="f" style="max-width:160px"><span>기타 비용 <span class="muted small">(있을 때만)</span></span><input class="amt" name="extraCost" inputmode="numeric" value="${fmtInt(e.extraCost)}"></label>
   </div>
   <div class="row" data-pt style="margin-top:10px">
-    <label class="f" style="max-width:130px"><span>카드 포인트 %</span><input name="ptRate" inputmode="decimal" value="${h(e.ptRate ?? '')}" placeholder="자동"></label>
+    <label class="f" style="max-width:150px"><span>카드 포인트 % <span class="muted small">(카드별 기억)</span></span><input name="ptRate" inputmode="decimal" value="${h(e.ptRate ?? '')}" placeholder="자동"></label>
     <label class="f" style="max-width:180px"><span>포인트 대상 금액</span><input class="amt" name="ptBase" inputmode="numeric" value="${fmtInt(e.ptBase)}" placeholder="결제액"></label>
     <div class="grow small" data-ptout style="padding-bottom:9px"></div>
   </div></div>`;
@@ -528,6 +552,19 @@ function applyCatLayout(root) {
   else if (fMer.dataset.auto) { fMer.value = ''; fMt.value = ''; }
   fMer.dataset.auto = kr ? '1' : '';
 }
+/* 테크 카드 포인트 %: 카드·테크 종류별로 마지막에 쓴 %를 기억해 새 입력에 자동으로 채움 (고치면 고친 값이 다음 기본값) */
+function fillTechRate(root) {
+  if (root.dataset.editId) return;
+  const k = get($('[name=categoryId]', root).value)?.kind; const card = get($('[name=payId]', root).value); const f = $('[name=ptRate]', root);
+  if (!f || !TECH_KINDS.includes(k) || card?.type !== 'card') return;
+  const r = (card.techRates || {})[k]; f.value = r !== undefined && r !== null ? r : ''; f.dataset.stored = f.value;
+}
+async function rememberTechRate(e) {
+  const k = get(e.categoryId)?.kind; const card = get(e.payId); if (!TECH_KINDS.includes(k) || card?.type !== 'card') return;
+  const cur = (card.techRates || {})[k] ?? ''; const nv = e.ptRate ?? '';
+  if (String(cur) === String(nv)) return;
+  card.techRates = { ...(card.techRates || {}), [k]: nv === '' ? undefined : nv }; await save(card);
+}
 /* 구매처 이름 → 등록된 구매처 찾기 (대소문자·앞뒤 공백 무시) */
 const findMerchant = (name) => { const k = String(name || '').trim().toLowerCase(); return k ? list('merchant').find(m => m.name.trim().toLowerCase() === k) : null; };
 /* 새 구매처면 저장할 때 자동으로 등록 (업종은 지금 고른 업종) */
@@ -555,7 +592,7 @@ function bindExpenseForm(root) {
     if (id === '__tech') { tOpen = !tOpen; $('[data-catchips]', root).innerHTML = catChips(fCat.value, tOpen); bindCats(); return; }
     if (id === '__new') { const c = await newCategory(); if (!c) return; id = c.id; }
     tOpen = false; fCat.value = id; $('[data-catchips]', root).innerHTML = catChips(id, false); bindCats();
-    applyCatLayout(root); root._autoInd && root._autoInd(); fillItemList(root); fCat.dispatchEvent(new Event('change'));
+    applyCatLayout(root); root._autoInd && root._autoInd(); fillItemList(root); fillTechRate(root); fCat.dispatchEvent(new Event('change'));
   });
   bindCats();
   const bindTopics = () => $$('[data-topic]', root).forEach(b => b.onclick = async () => {
@@ -589,15 +626,21 @@ function bindExpenseForm(root) {
   bindInds();
   root._autoInd = () => { if (!root.dataset.indManual) { iOpen = false; setInd(guessIndustry(root), false); } };
   if (!fCat.value || !get(fCat.value)) { const first = cats()[0]; if (first) { fCat.value = first.id; $$('[data-cat]', root).forEach(x => x.classList.toggle('on', x.dataset.cat === first.id)); } }
-  applyCatLayout(root); root._autoInd(); fillItemList(root);
-  fPay.dataset.prev = fPay.value;
+  applyCatLayout(root); root._autoInd(); fillItemList(root); fillTechRate(root);
+  let pOpen = false;
+  const bindPays = () => $$('[data-pay]', root).forEach(b => b.onclick = async () => {
+    let id = b.dataset.pay;
+    if (id === '__more') { pOpen = !pOpen; $('[data-paychips]', root).innerHTML = payChips(fPay.value, pOpen); bindPays(); return; }
+    if (id === '__newpay') { const p = await newPayDialog(); if (!p) return; id = p.id; }
+    pOpen = false; fPay.value = id; $('[data-paychips]', root).innerHTML = payChips(id, false); bindPays(); fPay.dispatchEvent(new Event('change'));
+  });
+  bindPays();
+  if (!fPay.value) { const first = $('[data-pay]:not([data-pay="__more"])', root); if (first) { fPay.value = first.dataset.pay; $('[data-paychips]', root).innerHTML = payChips(fPay.value, false); bindPays(); } }
   fPay.addEventListener('change', async () => {
-    if (fPay.value === '__newpay') { const p = await newPayDialog(); fPay.innerHTML = payOptions(p ? p.id : fPay.dataset.prev); fPay.dispatchEvent(new Event('input')); }
-    fPay.dataset.prev = fPay.value;
     $('[data-method]', root).style.display = get(fPay.value)?.type === 'card' ? '' : 'none';
     { const dm = get(fPay.value)?.defaultMethod || '일반'; const fm = $('[name=method]', root); if (fm.value !== dm) { fm.value = dm; mOpen = false; $('[data-methodchips]', root).innerHTML = methodChips(dm, false); bindMethods(); } }   // 카드마다 기본 결제 방법
     $('[data-indrow]', root).style.display = get(fPay.value)?.type === 'card' ? '' : 'none';
-    formExtras(root); techPreview(root);
+    fillTechRate(root); formExtras(root); techPreview(root);
   });
   const upd = () => { formExtras(root); techPreview(root); };
   $$('input,select', root).forEach(el => { el.addEventListener('input', upd); el.addEventListener('change', upd); });
@@ -658,7 +701,8 @@ function techPreview(root) {
   const evAmt = ev ? ev.received + ev.pending : calcEventBonus(v('payId'), mer?.id || '', industry, amount).reduce((a, x) => a + x.amt, 0);
   const settle = numx(v('cashout')), cost = numx(v('extraCost'));
   const sd = kind === 'kream' && settle ? (v('settleDate') || nextBizDay(v('soldDate') || v('date'))) : '';
-  out.innerHTML = (card?.type === 'card' ? `${auto ? '<span class="badge">자동</span> ' : ''}<b>${+rate.toFixed(2)}%</b> × ${won(base)} = <b>${(pts||0).toLocaleString('ko-KR')}P</b>` : '')
+  const stored = $('[name=ptRate]', root)?.dataset.stored; const isStored = !auto && stored !== undefined && stored !== '' && v('ptRate').trim() === stored;
+  out.innerHTML = (card?.type === 'card' ? `${auto ? '<span class="badge">자동</span> ' : isStored ? '<span class="badge acc">카드 저장값</span> ' : '<span class="badge warn">직접</span> '}<b>${+rate.toFixed(2)}%</b> × ${won(base)} = <b>${(pts||0).toLocaleString('ko-KR')}P</b>` : '')
     + (settle ? `<div style="margin-top:3px">예상 손익: 정산 ${won(settle)} − 결제 ${won(amount)}${cost ? ` − 비용 ${won(cost)}` : ''} + 포인트 ${won(pts)}${evAmt ? ` + 이벤트 ${won(evAmt)}` : ''} = <b class="${settle - amount - cost + pts + evAmt >= 0 ? 'good' : 'bad'}">${won(settle - amount - cost + pts + evAmt)}</b>${sd ? ` <span class="muted">· 정산 ${fmtDate(sd)}</span>` : ''}</div>` : '');
 }
 /* 입력 중 바로 결제수단 추가: 카드(실적·혜택은 나중에 카드 탭에서) 또는 기타 결제수단(지역화폐·상품권 등) */
@@ -734,10 +778,12 @@ VIEWS.input = {
     const overdue = events().filter(ev => evCalc(ev).status === '확인 필요');
     const ny = String(+today().slice(0, 4) + 1); const needHol = today().slice(5, 7) === '12' && !(settings().holidays || []).some(x => x.date.startsWith(ny));
     const missN = list('expense').filter(e => missingOf(e).length).length;
-    return `<h1>입력</h1>${missN ? `<div class="hint">🔧 정보가 비어 있는 예전 입력 건이 <b>${missN}건</b> 있어요 (결제 방법·업종·주제·정산 금액·해외 매입 금액). <button class="btn sm" data-gofix>보완하기</button></div>` : ''}${needHol ? `<div class="hint">📅 ${ny}년 공휴일이 아직 없어요. 크림 정산일·카드 결제일 계산에 쓰여요. <button class="btn sm" data-nav="settings">설정에서 추가</button></div>` : ''}${overdue.length ? `<div class="hint" style="border-color:var(--bad);background:var(--bad-soft)">🎁 지급 예정일이 지난 이벤트가 <b>${overdue.length}건</b> 있어요: ${overdue.map(ev => h(ev.name)).join(', ')} <button class="btn sm" data-nav="events">확인하기</button></div>` : ''}
+    const dueR = dueRecurs();
+    return `<h1>입력</h1>${dueR.map(x => `<div class="hint" style="border-color:var(--good);background:var(--good-soft);display:flex;gap:10px;align-items:center;flex-wrap:wrap">💰 <span><b>${h(x.r.name)}</b> ${fmtDate(x.date)} 입금 예정일이 지났어요. 들어왔나요?</span> <label style="display:inline-flex;gap:6px;align-items:center;cursor:pointer"><input type="checkbox" data-reccheck="${x.r.id}|${x.m}" style="width:20px;height:20px"> <b>받음</b> <span class="muted small">(${won(recurAmount(x.r))})</span></label> <button class="btn sm" data-recok="${x.r.id}|${x.m}">금액 다르면</button></div>`).join('')}${missN ? `<div class="hint">🔧 정보가 비어 있는 예전 입력 건이 <b>${missN}건</b> 있어요 (결제 방법·업종·주제·정산 금액·해외 매입 금액). <button class="btn sm" data-gofix>보완하기</button></div>` : ''}${needHol ? `<div class="hint">📅 ${ny}년 공휴일이 아직 없어요. 크림 정산일·카드 결제일 계산에 쓰여요. <button class="btn sm" data-nav="settings">설정에서 추가</button></div>` : ''}${overdue.length ? `<div class="hint" style="border-color:var(--bad);background:var(--bad-soft)">🎁 지급 예정일이 지난 이벤트가 <b>${overdue.length}건</b> 있어요: ${overdue.map(ev => h(ev.name)).join(', ')} <button class="btn sm" data-nav="events">확인하기</button></div>` : ''}
     <div class="panel">
       <div class="toolbar"><div class="seg"><button data-mode="expense" class="${S.entryMode === 'expense' ? 'on' : ''}">지출</button><button data-mode="income" class="${S.entryMode === 'income' ? 'on' : ''}">수입 (내 생활)</button></div>
       <span class="sub small">Enter로 저장 · 저장 후 날짜·분류·결제수단은 그대로 유지돼요</span></div>
+      ${S.entryMode === 'income' ? recurPanelHTML() : ''}
       <form id="entry">${S.entryMode === 'expense' ? expenseFormHTML(base) : incomeFormHTML({ date: last.date || today() })}
         <div class="row" style="margin-top:14px;justify-content:flex-end"><button class="btn pri" type="submit" style="min-width:140px">저장</button></div>
       </form>
@@ -747,6 +793,7 @@ VIEWS.input = {
   mount(root) {
     $$('[data-mode]', root).forEach(b => b.onclick = () => { S.entryMode = b.dataset.mode; render(); });
     const gf = $('[data-gofix]', root); if (gf) gf.onclick = () => fixerDialog();
+    bindRecur(root);
     const form = $('#entry', root);
     if (S.entryMode === 'expense') {
       bindExpenseForm(form);
@@ -775,7 +822,7 @@ VIEWS.input = {
           const e = await ensureMerchant(readExpenseForm(form));
           const dup = list('expense').find(x => x.date === e.date && x.amount === e.amount && x.payId === e.payId && (x.merchantId || '') === (e.merchantId || ''));
           if (dup && !confirmBox(`같은 날짜·결제수단·구매처·금액의 지출이 이미 있어요.\n(${fmtDate(dup.date)} ${merchName(dup)} ${won(dup.amount)}${dup.item ? ' · ' + dup.item : ''})\n그래도 저장할까요?`)) return;
-          await save(e);
+          await save(e); await rememberTechRate(e);
           localStorage.setItem('gg_lastentry', JSON.stringify({ date: e.date, categoryId: e.categoryId, payId: e.payId })); S.entryCat = e.categoryId;
           const hit = eventHitMessage(e); toast(hit || `저장: ${catName(e.categoryId)} · ${merchName(e) !== '-' ? merchName(e) : (e.item || payName(e.payId))} ${won(e.amount)}`);
         } else {
@@ -819,7 +866,7 @@ function expenseTable(rows, { compact = false, selectable = false } = {}) {
 }
 function incomeTable(rows) {
   if (!rows.length) return `<div class="empty">수입 내역이 없어요</div>`;
-  return `<div class="tablewrap"><table><thead><tr><th>날짜</th><th>내용</th><th>메모</th><th class="n">금액</th><th></th></tr></thead><tbody>${rows.map(i => `<tr><td>${fmtDate(i.date)}</td><td>${h(i.source)}</td><td>${h(i.memo)}</td><td class="n">${won(i.amount)}</td><td style="white-space:nowrap"><button class="btn sm" data-iedit="${i.id}">수정</button> <button class="btn sm danger" data-del="${i.id}">삭제</button></td></tr>`).join('')}</tbody></table></div>`;
+  return `<div class="tablewrap"><table><thead><tr><th>날짜</th><th>내용</th><th>메모</th><th class="n">금액</th><th></th></tr></thead><tbody>${rows.map(i => `<tr><td>${fmtDate(i.date)}</td><td>${h(i.source)}${i.recurId ? ' <span class="badge acc">정기</span>' : ''}</td><td>${h(i.memo)}</td><td class="n">${won(i.amount)}</td><td style="white-space:nowrap"><button class="btn sm" data-iedit="${i.id}">수정</button> <button class="btn sm danger" data-del="${i.id}">삭제</button></td></tr>`).join('')}</tbody></table></div>`;
 }
 function bindRowActions(root) {
   $$('[data-edit]', root).forEach(b => b.onclick = () => editExpense(b.dataset.edit));
@@ -849,7 +896,7 @@ function editExpense(id) {
           const bill = billMap().get(id); const before = e.amount;
           const draft = readExpenseForm($('#eform', box), { ...e });
           if (bill && draft.amount !== before && !confirmBox(`이 건은 청구서 "${bill.title}"에 들어 있어요.\n청구서에는 발행 당시 금액(${won(billAmt(bill, id))})이 그대로 유지되고, 청구서 화면에서 [현재 금액으로 갱신]을 눌러야 바뀌어요.\n수정할까요?`)) return;
-          await ensureMerchant(draft); Object.assign(e, draft); await save(e); closeModal(); toast('수정됨'); refreshView();
+          await ensureMerchant(draft); Object.assign(e, draft); await save(e); await rememberTechRate(e); closeModal(); toast('수정됨'); refreshView();
         } catch (err) { toast(err.message); }
       };
       $$('[data-unlink]', box).forEach(b => b.onclick = async () => { const r = get(b.dataset.unlink); r.expenseIds = r.expenseIds.filter(x => x !== id); await save(r); b.closest('.badge').remove(); toast('영수증 연결 해제'); refreshView(); });
@@ -988,6 +1035,93 @@ function editListDialog(kind, { addFocus = false } = {}) {
       const st = settings(); cfg.set(st, keep.map(r => r.name)); ch.add(st);
       await saveMany([...ch]); toast(`${cfg.title} 저장됨`); res(renames); closeModal();
     };
+  });
+}
+
+/* ---------- 정기 수입 (월급 등): 매달 정해진 날, 휴일이면 그 전 영업일(무조건 그 달 안) ---------- */
+const recurs = () => list('recur').sort((a, b) => (a.order ?? 0) - (b.order ?? 0) || a.name.localeCompare(b.name, 'ko'));
+function prevBizDay(d) { const dt = new Date(d + 'T00:00:00'); for (let i = 0; i < 30; i++) { dt.setDate(dt.getDate() - 1); const s = dstr(dt); if (isBizDay(s)) return s; } return d; }
+function recurDate(r, m) {
+  const [y, mo] = m.split('-').map(Number); const last = new Date(y, mo, 0).getDate();
+  const d = r.day === 'last' ? last : Math.min(num(r.day) || last, last); const ds = `${m}-${String(d).padStart(2, '0')}`;
+  if (isBizDay(ds)) return ds;
+  const p = prevBizDay(ds); if (ym(p) === m) return p;   // 전 영업일이 지난달로 넘어가면 → 이달 첫 영업일
+  return nextBizDay(ds);
+}
+const recurAmount = (r) => { const last = list('income').filter(i => i.recurId === r.id).sort((a, b) => b.date.localeCompare(a.date))[0]; return last ? last.amount : num(r.amount); };
+function recurStatus(r, m) {
+  const inc = list('income').find(i => i.recurId === r.id && i.recurMonth === m); if (inc) return { st: 'done', inc, date: inc.date };
+  if (list('recurskip').some(x => x.recurId === r.id && x.month === m)) return { st: 'skip', date: recurDate(r, m) };
+  const d = recurDate(r, m); return { st: d <= today() ? 'due' : 'upcoming', date: d };
+}
+/* 받았는지 확인이 필요한 정기 수입 (최근 3개월, 시작 월 이후) */
+function dueRecurs() {
+  const out = []; const cur = thisMonth(); const ms = [addMonth(cur, -2), addMonth(cur, -1), cur];
+  recurs().forEach(r => { if (r.active === false) return; ms.forEach(m => { if (m < (r.from || '0000-00')) return; const s = recurStatus(r, m); if (s.st === 'due') out.push({ r, m, date: s.date }); }); });
+  return out;
+}
+const recurDayLabel = (r) => r.day === 'last' ? '말일' : `${num(r.day)}일`;
+function recurConfirmDialog(r, m) {
+  const s = recurStatus(r, m);
+  return new Promise(res => openModal(mhd(`💰 ${h(r.name)} · ${monthLabel(m)}`) + `
+    <div class="hint">예정일 <b>${fmtDate(s.date)}</b> (매월 ${recurDayLabel(r)}${(() => { const [y, mo] = m.split('-').map(Number); const last = new Date(y, mo, 0).getDate(); const nd = `${m}-${String(r.day === 'last' ? last : Math.min(num(r.day) || last, last)).padStart(2, '0')}`; return nd !== s.date ? ` · ${fmtDate(nd)}이 휴일이라 ${nd > s.date ? '앞당김' : '미룸'}` : ''; })()}) · 금액은 지난번 받은 금액으로 채워져 있어요.</div>
+    <div class="row"><label class="f"><span>받은 날</span><input type="date" name="rd" value="${s.date}"></label><label class="f grow"><span>받은 금액</span><input class="amt" inputmode="numeric" name="ra" value="${fmtInt(recurAmount(r))}"></label></div>
+    <label class="f" style="margin-top:8px"><span>메모</span><input name="rm" placeholder="예: 상여 포함"></label>
+    <div class="mft"><button class="btn" data-skip style="margin-right:auto">이번 달은 없음</button><button class="btn" data-close>취소</button><button class="btn pri" data-ok>받았어요</button></div>`, {
+    onClose: () => res(false),
+    mount: (box) => {
+      $('[data-ok]', box).onclick = async () => { const a = numx($('[name=ra]', box).value); if (!a) return toast('금액을 입력하세요'); await save({ id: uid(), type: 'income', date: $('[name=rd]', box).value || s.date, source: r.name, amount: a, memo: $('[name=rm]', box).value.trim(), recurId: r.id, recurMonth: m }); toast(`${r.name} ${won(a)} 기록했어요`); res(true); closeModal(); };
+      $('[data-skip]', box).onclick = async () => { await save({ id: uid(), type: 'recurskip', recurId: r.id, month: m }); toast(`${monthLabel(m)} ${r.name}: 없음으로 처리`); res(true); closeModal(); };
+    }
+  }));
+}
+function recurEditor(r) {
+  const d = r ? { ...r } : { id: uid(), type: 'recur', name: '', amount: 0, day: 'last', from: thisMonth(), memo: '', active: true, order: recurs().length };
+  openModal(mhd(r ? '정기 수입 수정' : '정기 수입 추가') + `
+    <div class="row"><label class="f grow"><span>이름</span><input name="n" value="${h(d.name)}" placeholder="예: 월급, 사례비, 강의료"></label>
+      <label class="f" style="max-width:160px"><span>금액 (기본값)</span><input class="amt" inputmode="numeric" name="a" value="${fmtInt(d.amount)}"></label></div>
+    <div class="row" style="margin-top:8px"><label class="f"><span>매월 입금일</span><select name="d"><option value="last" ${d.day === 'last' ? 'selected' : ''}>말일</option>${Array.from({ length: 31 }, (_, i) => i + 1).map(i => `<option value="${i}" ${String(d.day) === String(i) ? 'selected' : ''}>${i}일</option>`).join('')}</select></label>
+      <label class="f"><span>시작 월</span><input type="month" name="f" value="${d.from || thisMonth()}"></label>
+      <label class="chip ${d.active !== false ? 'on' : ''}" data-act>사용 중</label></div>
+    <label class="f" style="margin-top:8px"><span>메모</span><input name="m" value="${h(d.memo || '')}"></label>
+    <div class="hint">입금일이 주말·공휴일이면 그 <b>전 영업일</b>로 앞당겨요(그 달을 넘기지 않아요). 금액은 매달 받을 때 지난번 금액이 미리 채워지고, 달라졌으면 그때 고치면 돼요.</div>
+    <div class="mft">${r ? '<button class="btn danger" data-del style="margin-right:auto">삭제</button>' : ''}<button class="btn" data-close>취소</button><button class="btn pri" data-ok>저장</button></div>`, {
+    mount: (box) => {
+      $('[data-act]', box).onclick = (e) => { e.currentTarget.classList.toggle('on'); };
+      $('[data-ok]', box).onclick = async () => {
+        const n = $('[name=n]', box).value.trim(); if (!n) return toast('이름을 입력하세요');
+        Object.assign(d, { name: n, amount: numx($('[name=a]', box).value), day: $('[name=d]', box).value === 'last' ? 'last' : num($('[name=d]', box).value), from: $('[name=f]', box).value || thisMonth(), memo: $('[name=m]', box).value.trim(), active: $('[data-act]', box).classList.contains('on') });
+        await save(Object.assign(r || {}, d)); closeModal(); toast('정기 수입 저장됨'); render();
+      };
+      const del = $('[data-del]', box); if (del) del.onclick = async () => { if (!confirmBox(`"${r.name}" 정기 수입을 삭제할까요? 이미 기록된 수입은 그대로 남아요.`)) return; await remove(r.id); closeModal(); render(); };
+    }
+  });
+}
+function recurPanelHTML() {
+  const rs = recurs().filter(r => r.active !== false); const m = thisMonth();
+  if (!rs.length) return `<div class="panel"><div class="toolbar" style="margin:0"><h2 style="margin:0">정기 수입</h2><span class="sub small">월급처럼 매달 정해진 날 들어오는 수입을 등록해 두면, 그날 확인만 하면 돼요.</span><button class="btn sm pri" data-recadd style="margin-left:auto">＋ 정기 수입 추가</button></div></div>`;
+  return `<div class="panel"><div class="toolbar"><h2 style="margin:0">정기 수입 · ${monthLabel(m)}</h2><button class="btn sm" data-recadd style="margin-left:auto">＋ 추가</button></div>
+    <table><tbody>${rs.map(r => { const s = recurStatus(r, m); return `<tr><td><b>${h(r.name)}</b> <span class="muted small">매월 ${recurDayLabel(r)}</span></td><td>${fmtDate(s.date)}</td><td class="n">${s.st === 'done' ? won(s.inc.amount) : `<span class="muted">${won(recurAmount(r))}</span>`}</td>
+      <td><label style="display:inline-flex;gap:6px;align-items:center;cursor:pointer;white-space:nowrap"><input type="checkbox" data-reccheck="${r.id}|${m}" ${s.st === 'done' ? 'checked' : ''} style="width:20px;height:20px"> <b class="${s.st === 'done' ? 'good' : ''}">받음</b></label>
+        ${s.st === 'skip' ? ' <span class="badge">이번 달 없음</span>' : s.st === 'due' ? ' <span class="badge warn">확인 필요</span>' : s.st === 'upcoming' ? ' <span class="badge acc">예정</span>' : ''}</td>
+      <td style="white-space:nowrap">${s.st !== 'done' ? `<button class="btn sm" data-recok="${r.id}|${m}" title="금액·날짜를 바꿔서 기록">금액 다르면</button> ` : ''}<button class="btn sm" data-recedit="${r.id}">설정</button></td></tr>`; }).join('')}</tbody></table>
+    <p class="small sub" style="margin-top:6px">체크하면 지난번 금액·예정일로 바로 기록돼요. 금액이 다르면 [금액 다르면]을 눌러 주세요. 체크를 풀면 그 달 기록이 지워져요.</p></div>`;
+}
+function bindRecur(root) {
+  $$('[data-recadd]', root).forEach(b => b.onclick = () => recurEditor());
+  $$('[data-recedit]', root).forEach(b => b.onclick = () => recurEditor(get(b.dataset.recedit)));
+  $$('[data-recok]', root).forEach(b => b.onclick = async () => { const [id, m] = b.dataset.recok.split('|'); if (await recurConfirmDialog(get(id), m)) render(); });
+  $$('[data-reccheck]', root).forEach(c => c.onchange = async () => {
+    const [id, m] = c.dataset.reccheck.split('|'); const r = get(id); const s = recurStatus(r, m);
+    if (c.checked) {
+      for (const k of list('recurskip').filter(x => x.recurId === id && x.month === m)) await remove(k.id);
+      const a = recurAmount(r); await save({ id: uid(), type: 'income', date: s.date <= today() ? s.date : today(), source: r.name, amount: a, memo: '', recurId: id, recurMonth: m });
+      toast(`${r.name} ${won(a)} 받음으로 기록`);
+    } else if (s.inc) {
+      if (!confirmBox(`${monthLabel(m)} ${r.name} ${won(s.inc.amount)} 기록을 지울까요?`)) { c.checked = true; return; }
+      await remove(s.inc.id); toast('받음 기록을 지웠어요');
+    }
+    render();
   });
 }
 
@@ -1828,7 +1962,7 @@ VIEWS.summary = {
     const tmax = Math.max(1, ...trend.flatMap(t => [t.inc, t.out]));
     return `<h1>요약</h1>
     <div class="panel"><label class="f" style="max-width:200px"><span>월</span><input type="month" data-sum value="${m}"></label></div>
-    <div class="kpis"><div class="kpi"><div class="l">내 생활 수입</div><div class="v good">${won(inc)}</div></div><div class="kpi"><div class="l">내 생활 지출</div><div class="v">${won(lifeOut)}</div></div>
+    <div class="kpis"><div class="kpi"><div class="l">내 생활 수입</div><div class="v good">${won(inc)}</div>${(() => { const pend = recurs().filter(r => r.active !== false && m >= (r.from || '0000-00')).map(r => [r, recurStatus(r, m)]).filter(([r, s]) => s.st === 'upcoming' || s.st === 'due'); return pend.length ? `<div class="small sub">아직 안 들어온 정기 수입 ${won(pend.reduce((a, [r]) => a + recurAmount(r), 0))} (${pend.map(([r, s]) => h(r.name) + ' ' + fmtDate(s.date)).join(', ')})</div>` : ''; })()}</div><div class="kpi"><div class="l">내 생활 지출</div><div class="v">${won(lifeOut)}</div></div>
     ${(() => { const tp = techPnl(m); const net = inc + tp.confirmed - lifeOut; return `<div class="kpi"><div class="l">테크 손익 <span class="small">(확정)</span></div><div class="v ${tp.confirmed >= 0 ? 'good' : 'bad'}">${won(tp.confirmed)}</div><div class="small sub">예정 ${tp.pending >= 0 ? '+' : ''}${won(tp.pending)} (카드 포인트·이벤트)</div></div>
     <div class="kpi"><div class="l">차액 <span class="small">(수입 + 테크 확정 − 지출)</span></div><div class="v ${net >= 0 ? 'good' : 'bad'}">${won(net)}</div><div class="small sub">예정분까지 넣으면 ${won(net + tp.pending)}</div></div>`; })()}
     <div class="kpi"><div class="l">받아야 할 돈 (청구서)</div><div class="v bad">${won(outstanding)}</div></div><div class="kpi"><div class="l">아직 청구 안 한 돈</div><div class="v warnc">${won(unb)}</div></div>
@@ -1863,6 +1997,9 @@ VIEWS.settings = {
       ${list('merchant').sort((a, b) => a.name.localeCompare(b.name, 'ko')).map(m => `<tr><td><input value="${h(m.name)}" data-mname="${m.id}"></td><td><select data-mind="${m.id}">${st.industries.map(i => `<option ${i === m.industry ? 'selected' : ''}>${h(i)}</option>`).join('')}</select></td><td><button class="btn sm danger" data-mdel="${m.id}">삭제</button></td></tr>`).join('')}
     </tbody></table></div></div>
     ${[['topic', '내 생활 주제', topics()], ['industry', '업종', st.industries], ['method', '카드 결제 방법', methods()]].map(([k, t, arr]) => `<div class="panel"><h2>${t} <button class="btn sm pri" data-editlist="${k}">✎ 편집 (이름·추가·삭제·순서)</button></h2><div class="chips">${arr.map((x, i) => `<span class="chip" style="${k === 'industry' && i >= MAIN_N ? 'opacity:.6' : ''}">${h(x)}</span>`).join('')}</div>${k === 'industry' ? `<p class="small sub">흐린 항목은 입력 화면의 [기타] 안에 있어요.</p>` : ''}${k === 'topic' ? `<div style="text-align:right;margin-top:6px"><button class="btn sm" data-topicreset>추천 목록으로 되돌리기</button></div>` : ''}</div>`).join('')}
+    <div class="panel"><h2>정기 수입 <button class="btn sm pri" data-recadd>＋ 추가</button></h2>
+      ${recurs().length ? `<table><thead><tr><th>이름</th><th>입금일</th><th class="n">기본 금액</th><th>시작</th><th>상태</th><th></th></tr></thead><tbody>${recurs().map(r => `<tr><td>${h(r.name)}</td><td>매월 ${recurDayLabel(r)}</td><td class="n">${won(r.amount)}</td><td>${monthLabel(r.from || thisMonth())}</td><td>${r.active === false ? '<span class="badge">멈춤</span>' : '<span class="badge good">사용 중</span>'}</td><td><button class="btn sm" data-recedit="${r.id}">수정</button></td></tr>`).join('')}</tbody></table>` : '<p class="small sub">등록된 정기 수입이 없어요.</p>'}
+      <p class="small sub">입금일이 주말·공휴일이면 그 전 영업일(같은 달 안)로 계산해요. 예정일이 지나면 입력 화면에 "들어왔나요?" 알림이 떠요.</p></div>
     <div class="panel"><h2>기타 결제수단 <span class="small sub">(카드는 카드 탭에서 관리)</span></h2>
       ${list('paymethod').length ? `<ul class="listedit">${list('paymethod').map(pm => `<li><input value="${h(pm.name)}" data-pmname="${pm.id}" style="flex:1"><button class="btn sm danger" data-pmdel="${pm.id}">삭제</button></li>`).join('')}</ul>` : '<p class="small sub">현금·계좌이체 말고 추가한 결제수단이 없어요. 입력 화면의 결제수단 목록 맨 아래 [＋ 결제수단 추가]로 넣을 수 있어요.</p>'}</div>
 
@@ -1895,6 +2032,7 @@ VIEWS.settings = {
     $$('[data-mdel]', root).forEach(b => b.onclick = async () => { if (!confirmBox('구매처를 삭제할까요? 이미 입력한 내역에는 이름이 그대로 남아요.')) return; await remove(b.dataset.mdel); render(); });
     $$('[data-editlist]', root).forEach(b => b.onclick = async () => { const r = await editListDialog(b.dataset.editlist); if (r) render(); });
     $('[data-topicreset]', root).onclick = async () => { if (!confirmBox('주제 목록을 추천 목록으로 되돌릴까요? (이미 입력한 기록의 주제는 그대로 남아요)')) return; st.topics = [...DEFAULT_TOPICS]; await save(st); render(); };
+    bindRecur(root);
     $$('[data-pmname]', root).forEach(i => i.onchange = async () => { const pm = get(i.dataset.pmname); pm.name = i.value.trim() || pm.name; await save(pm); toast('결제수단 이름 변경'); });
     $$('[data-pmdel]', root).forEach(b => b.onclick = async () => { if (!confirmBox('결제수단을 삭제할까요? 이미 입력한 내역은 남아요.')) return; await remove(b.dataset.pmdel); render(); });
     $('[data-savehol]', root).onclick = async () => {
