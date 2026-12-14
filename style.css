@@ -108,6 +108,7 @@ tr.sel td{background:var(--accent-soft)}
   .hide-m{display:none}
   th,td{white-space:nowrap;padding:6px}
   .tablewrap{max-height:none}
+  [data-ptout],[data-instout]{flex:1 1 100%;padding-bottom:0!important}
   .paper{padding:16px}
 }
 @media print{
