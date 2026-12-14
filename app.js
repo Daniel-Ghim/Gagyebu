@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2026.12.15-14';
+const APP_VERSION = '2026.12.15-15';
 /* =========================================================
    정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
    ========================================================= */
@@ -1491,6 +1491,24 @@ function eventAllocByExpense() {
   return m;
 }
 
+/* ---------- 테크 손익 (요약 탭용, 테크 탭과 같은 계산) ----------
+   확정 = 정산이 입력된 건의 매매 손익 + 받은 이벤트 보상 / 예정 = 카드 예상 포인트 + 아직 안 받은 이벤트 보상 */
+function techPnl(m) {
+  const basis = S.techBasis || 'pay';
+  const techIds = cats().filter(c => TECH_KINDS.includes(c.kind)).map(c => c.id); const rfm = refundMap();
+  let trade = 0, pt = 0, evR = 0, evP = 0;
+  list('expense').filter(e => techIds.includes(e.categoryId) && !(e.amount < 0 && e.refOf) && (!m || ym(e.date) === m)).forEach(e => {
+    pt += benefitOf(e) + list('expense').filter(x => x.refOf === e.id && x.amount < 0).reduce((a, x) => a + benefitOf(x), 0);
+    const paid = Math.max(0, netAmount(e, rfm));
+    if (e.cashout || paid <= 0) trade += (e.cashout || 0) - paid - (e.extraCost || 0) - instInterest(e);
+  });
+  events().forEach(ev => {
+    const c = evCalc(ev); if (!c.xs.some(e => techIds.includes(e.categoryId))) return;
+    c.alloc.forEach(a => { const when = basis === 'pay' ? a.date : (a.state === 'received' ? c.lastRecv : (ev.payoutDate || a.date)); if (m && ym(when) !== m) return; if (a.state === 'received') evR += a.amount; else evP += a.amount; });
+  });
+  return { trade, pt, evR, evP, confirmed: trade + evR, pending: pt + evP };
+}
+
 /* ---------- 5. 테크 (상테크·크림테크) ---------- */
 /* 손익 = 정산(받을 돈) − 결제 − 기타 비용 + 카드 포인트 + 이벤트 보상 */
 const settleDateOf = (e) => e.settleDate || (get(e.categoryId)?.kind === 'kream' && e.cashout ? nextBizDay(e.soldDate || e.date) : (e.soldDate || e.date));
@@ -1678,19 +1696,20 @@ VIEWS.summary = {
     const cardRows = cards().map(c => { const used = cardExpenses(c.id, m).reduce((s, e) => s + e.amount, 0); const est = cardMonthCalc(c, m).state.total; const act = S.items.get(`actual_${c.id}_${m}`); return `<tr><td>${h(cardLabel(c))}</td><td class="n">${won(used)}</td><td class="n">${won(est)}</td><td class="n">${act && !act.deleted && act.amount ? won(act.amount) : '<span class="muted">-</span>'}</td></tr>`; }).join('');
     // 12개월 추이
     const months = Array.from({ length: 6 }, (_, i) => addMonth(m, i - 5));
-    const trend = months.map(mm => ({ mm, inc: list('income').filter(i => ym(i.date) === mm).reduce((s, i) => s + i.amount, 0), out: list('expense').filter(e => life && e.categoryId === life.id && ym(e.date) === mm).reduce((s, e) => s + e.amount, 0) }));
+    const trend = months.map(mm => ({ mm, inc: list('income').filter(i => ym(i.date) === mm).reduce((s, i) => s + i.amount, 0) + techPnl(mm).confirmed, out: list('expense').filter(e => life && e.categoryId === life.id && ym(e.date) === mm).reduce((s, e) => s + e.amount, 0) }));
     const tmax = Math.max(1, ...trend.flatMap(t => [t.inc, t.out]));
     return `<h1>요약</h1>
     <div class="panel"><label class="f" style="max-width:200px"><span>월</span><input type="month" data-sum value="${m}"></label></div>
     <div class="kpis"><div class="kpi"><div class="l">내 생활 수입</div><div class="v good">${won(inc)}</div></div><div class="kpi"><div class="l">내 생활 지출</div><div class="v">${won(lifeOut)}</div></div>
-    <div class="kpi"><div class="l">내 생활 차액</div><div class="v ${inc - lifeOut >= 0 ? 'good' : 'bad'}">${won(inc - lifeOut)}</div></div>
+    ${(() => { const tp = techPnl(m); const net = inc + tp.confirmed - lifeOut; return `<div class="kpi"><div class="l">테크 손익 <span class="small">(확정)</span></div><div class="v ${tp.confirmed >= 0 ? 'good' : 'bad'}">${won(tp.confirmed)}</div><div class="small sub">예정 ${tp.pending >= 0 ? '+' : ''}${won(tp.pending)} (카드 포인트·이벤트)</div></div>
+    <div class="kpi"><div class="l">차액 <span class="small">(수입 + 테크 확정 − 지출)</span></div><div class="v ${net >= 0 ? 'good' : 'bad'}">${won(net)}</div><div class="small sub">예정분까지 넣으면 ${won(net + tp.pending)}</div></div>`; })()}
     <div class="kpi"><div class="l">받아야 할 돈 (청구서)</div><div class="v bad">${won(outstanding)}</div></div><div class="kpi"><div class="l">아직 청구 안 한 돈</div><div class="v warnc">${won(unb)}</div></div>
     <div class="kpi"><div class="l">받을 예정 이벤트 보상</div><div class="v acc" style="color:var(--accent)">${won(events().map(evCalc).filter(c => c.received <= 0 && c.achieved && !c.missed).reduce((a, c) => a + c.expected, 0))}</div></div></div>
     ${(() => { const cf = cashFlow(45); const o = cf.reduce((a, x) => a + (x.out || 0), 0), i = cf.filter(x => !x.pt).reduce((a, x) => a + (x.in || 0), 0); return `<div class="panel"><h2>돈 흐름 <span class="small sub">오늘부터 45일</span></h2>${cf.length ? `<div class="tablewrap"><table><thead><tr><th>날짜</th><th>내용</th><th class="n">나갈 돈</th><th class="n">들어올 돈</th></tr></thead><tbody>${cf.map(x => `<tr><td>${fmtDate(x.date)}</td><td>${h(x.label)}</td><td class="n bad">${x.out ? won(x.out) : ''}</td><td class="n good">${x.in ? won(x.in) + (x.pt ? ' <span class="muted small">P</span>' : '') : ''}</td></tr>`).join('')}<tr><td></td><td><b>합계</b> <span class="small muted">(포인트 제외)</span></td><td class="n bad"><b>${won(o)}</b></td><td class="n good"><b>${won(i)}</b></td></tr></tbody></table></div>` : '<div class="empty">예정된 출금·입금이 없어요</div>'}<p class="small sub">받을 청구금(${won(bills().reduce((s, b) => s + Math.max(0, billTotal(b) - billPaid(b)), 0))})은 날짜가 없어서 여기엔 빠져 있어요.</p></div>`; })()}
     ${(() => { if (!life) return ''; const xs = ex.filter(e => e.categoryId === life.id); const by = {}; xs.forEach(e => { const k = e.topic || '(주제 없음)'; by[k] = (by[k] || 0) + e.amount; }); const arr = Object.entries(by).sort((a, b) => b[1] - a[1]); const mx = Math.max(1, ...arr.map(x => x[1])); const prev = {}; list('expense').filter(e => e.categoryId === life.id && ym(e.date) === prevMonth(m)).forEach(e => { const k = e.topic || '(주제 없음)'; prev[k] = (prev[k] || 0) + e.amount; });
       return `<div class="panel"><h2>${monthLabel(m)} 내 생활 · 주제별</h2>${arr.length ? arr.map(([k, v]) => { const d = v - (prev[k] || 0); return `<div style="display:grid;grid-template-columns:120px 1fr 110px 90px;gap:10px;align-items:center;margin:6px 0"><span>${h(k)}</span><div class="bar" style="height:12px"><i style="width:${v / mx * 100}%;background:var(--good)"></i></div><span style="text-align:right">${won(v)}</span><span class="small ${d > 0 ? 'bad' : 'good'}" style="text-align:right">${prev[k] !== undefined || d ? (d > 0 ? '▲' : '▼') + won(Math.abs(d)) : ''}</span></div>`; }).join('') + '<p class="small sub">오른쪽은 지난달 대비</p>' : '<div class="empty">내 생활 지출 없음</div>'}</div>`; })()}
     <div class="panel"><h2>${monthLabel(m)} 분류별 지출</h2>${byCat.length ? byCat.map(x => `<div style="display:grid;grid-template-columns:120px 1fr 110px;gap:10px;align-items:center;margin:6px 0"><span>${h(x.c.name)}</span><div class="bar" style="height:12px"><i style="width:${x.s / max * 100}%"></i></div><span class="n" style="text-align:right">${won(x.s)}</span></div>`).join('') : '<div class="empty">지출 없음</div>'}</div>
-    <div class="panel"><h2>내 생활 최근 6개월</h2>${trend.map(t => `<div style="display:grid;grid-template-columns:80px 1fr 110px;gap:10px;align-items:center;margin:4px 0"><span class="small">${monthLabel(t.mm).slice(2)}</span><div><div class="bar" style="height:7px"><i style="width:${t.inc / tmax * 100}%;background:var(--good)"></i></div><div class="bar" style="height:7px"><i style="width:${t.out / tmax * 100}%;background:#98a2b3"></i></div></div><span class="small" style="text-align:right">+${won(t.inc)}<br>−${won(t.out)}</span></div>`).join('')}<p class="small sub">초록: 수입 · 회색: 지출</p></div>
+    <div class="panel"><h2>내 생활 최근 6개월</h2>${trend.map(t => `<div style="display:grid;grid-template-columns:80px 1fr 110px;gap:10px;align-items:center;margin:4px 0"><span class="small">${monthLabel(t.mm).slice(2)}</span><div><div class="bar" style="height:7px"><i style="width:${t.inc / tmax * 100}%;background:var(--good)"></i></div><div class="bar" style="height:7px"><i style="width:${t.out / tmax * 100}%;background:#98a2b3"></i></div></div><span class="small" style="text-align:right">+${won(t.inc)}<br>−${won(t.out)}</span></div>`).join('')}<p class="small sub">초록: 수입 + 테크 확정 손익 · 회색: 내 생활 지출</p></div>
     <div class="panel"><h2>${monthLabel(m)} 카드별</h2>${cardRows ? `<table><thead><tr><th>카드</th><th class="n">사용액</th><th class="n">예상 혜택</th><th class="n">실제 적립</th></tr></thead><tbody>${cardRows}</tbody></table>` : '<div class="empty">카드 없음</div>'}</div>`;
   },
   mount(root) { $('[data-sum]', root).onchange = (e) => { S.sumMonth = e.target.value || thisMonth(); render(); }; }
