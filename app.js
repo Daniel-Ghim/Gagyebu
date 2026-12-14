@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2026.12.15-9';
+const APP_VERSION = '2026.12.15-12';
 /* =========================================================
    정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
    ========================================================= */
@@ -123,7 +123,7 @@ const otherPays = () => [...FIXED_PAY, ...list('paymethod').sort((a, b) => (a.cr
 const payName = (id) => { const f = FIXED_PAY.find(p => p.id === id); if (f) return f.name; const it = get(id); return it ? (it.type === 'card' ? cardLabel(it) : it.name) : '-'; };
 const merchants = () => { const cnt = {}; list('expense').forEach(e => cnt[e.merchantId] = (cnt[e.merchantId] || 0) + 1); return list('merchant').sort((a, b) => (cnt[b.id] || 0) - (cnt[a.id] || 0) || a.name.localeCompare(b.name, 'ko')); };
 const merchName = (e) => get(e.merchantId)?.name || e.merchantName || e.topic || '-';
-const industryOf = (e) => get(e.merchantId)?.industry || e.industry || (typeof TOPIC_IND !== 'undefined' && TOPIC_IND[e.topic]) || '기타';
+const industryOf = (e) => e.industry || get(e.merchantId)?.industry || (typeof TOPIC_IND !== 'undefined' && TOPIC_IND[e.topic]) || '기타';
 const isGift = (e) => get(e.categoryId)?.kind === 'sangtech' || industryOf(e) === GIFT_INDUSTRY;
 const TECH_KINDS = ['sangtech', 'kream'];
 const isTechCat = (id) => TECH_KINDS.includes(get(id)?.kind);
@@ -292,6 +292,8 @@ function openModal(html, { wide = false, mount, onClose } = {}) {
 }
 function closeModal() { const l = modalStack.pop(); if (!l) return; l.back.remove(); if (l.onClose) l.onClose(); if (!modalStack.length && S.needRender) setTimeout(softRender, 50); }
 /* 다른 기기 변경을 받았을 때: 입력 중이면 끝날 때까지 화면 갱신을 미룸 */
+/* 수정·삭제 뒤 화면 갱신: 입력 화면이면 아래 목록만 다시 그려서 고른 분류와 쓰던 내용을 그대로 둠 */
+function refreshView() { if (S.view === 'input' && S.entryMode === 'expense' && S.refreshRecent && $('#entry')) S.refreshRecent(); else render(); }
 function softRender() {
   const ae = document.activeElement;
   if (modalStack.length || (ae && $('main')?.contains(ae) && /INPUT|SELECT|TEXTAREA/.test(ae.tagName) && (ae.value || '').length)) { S.needRender = true; return; }
@@ -302,26 +304,49 @@ document.addEventListener('click', e => { if (e.target.closest('[data-authsync]'
 const mhd = (t) => `<div class="mhd"><h2>${t}</h2><button class="btn link" data-close>닫기 ✕</button></div>`;
 document.addEventListener('click', e => { if (e.target.closest('[data-close]')) closeModal(); });
 /* 금액 칸 계산식: 830000+5000, 900000-20000, (10000+5000)*2 … 칸을 벗어나거나 Enter를 누르면 계산돼요 */
-function evalExpr(str) {
+function evalExpr(str, keepDecimal) {
   const s = String(str ?? '').replace(/[,\s원]/g, '').replace(/×/g, '*').replace(/÷/g, '/'); let i = 0;
   const numTok = () => { const m = s.slice(i).match(/^\d+(\.\d+)?/); if (!m) throw 0; i += m[0].length; return parseFloat(m[0]); };
   const factor = () => { if (s[i] === '-') { i++; return -factor(); } if (s[i] === '+') { i++; return factor(); } if (s[i] === '(') { i++; const v = expr(); if (s[i] !== ')') throw 0; i++; return v; } return numTok(); };
   const term = () => { let v = factor(); while (s[i] === '*' || s[i] === '/') { const o = s[i++]; const r = factor(); v = o === '*' ? v * r : v / r; } return v; };
   const expr = () => { let v = term(); while (s[i] === '+' || s[i] === '-') { const o = s[i++]; const r = term(); v = o === '+' ? v + r : v - r; } return v; };
-  try { if (!s) return null; const v = expr(); return i === s.length && isFinite(v) ? Math.round(v) : null; } catch { return null; }
+  try { if (!s) return null; const v = expr(); return i === s.length && isFinite(v) ? (keepDecimal ? Math.round(v * 1000) / 1000 : Math.round(v)) : null; } catch { return null; }
 }
 const isExpr = (v) => { const s = String(v ?? '').replace(/[,\s]/g, ''); return /[+*/()×÷]/.test(s) || /\d-/.test(s); };
 const numx = (v) => isExpr(v) ? (evalExpr(v) ?? 0) : num(v);
+const NUM_SEL = 'input.amt, input[inputmode="numeric"], input[inputmode="decimal"]';
 function bindAmount(root) {
-  $$('input.amt', root).forEach(inp => {
-    if (inp._amt) return; inp._amt = 1;
+  $$(NUM_SEL, root).forEach(inp => {
+    if (inp._amt) return; inp._amt = 1; const isAmt = inp.classList.contains('amt');
     inp.addEventListener('input', () => {
       if (isExpr(inp.value)) { inp.classList.add('expr'); return; }
       inp.classList.remove('expr');
+      if (!isAmt) return;
       const neg = inp.value.trim().startsWith('-'); const v = inp.value.replace(/[^\d]/g, ''); inp.value = v ? (neg ? '-' : '') + Number(v).toLocaleString('ko-KR') : (neg ? '-' : '');
     });
-    const calc = () => { if (!isExpr(inp.value)) return; const v = evalExpr(inp.value); if (v === null) return toast('계산식을 확인해 주세요'); inp.value = (v < 0 ? '-' : '') + Math.abs(v).toLocaleString('ko-KR'); inp.classList.remove('expr'); inp.dispatchEvent(new Event('input', { bubbles: true })); };
-    inp.addEventListener('blur', calc); inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') calc(); });
+    inp._calc = () => {
+      if (!isExpr(inp.value)) return; const v = evalExpr(inp.value, !isAmt); if (v === null) return toast('계산식을 확인해 주세요');
+      inp.value = isAmt ? (v < 0 ? '-' : '') + Math.abs(v).toLocaleString('ko-KR') : String(v); inp.classList.remove('expr'); inp.dispatchEvent(new Event('input', { bubbles: true }));
+    };
+    inp.addEventListener('blur', inp._calc); inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') inp._calc(); });
+  });
+}
+/* 폰: 숫자 칸에 들어가면 키보드 위에 [+ − × ÷ ( ) =] 줄을 띄움 (숫자 키패드엔 기호가 없어서) */
+function setupOpBar() {
+  if (!matchMedia('(pointer:coarse)').matches) return;
+  const bar = document.createElement('div'); bar.id = 'opbar';
+  bar.innerHTML = ['+', '−', '×', '÷', '(', ')', '='].map(k => `<button type="button" data-op="${k}">${k}</button>`).join('');
+  document.body.appendChild(bar); let target = null;
+  const place = () => { const vv = window.visualViewport; if (!vv) return; bar.style.top = (vv.offsetTop + vv.height - bar.offsetHeight) + 'px'; };
+  document.addEventListener('focusin', (e) => { if (e.target.matches && e.target.matches(NUM_SEL)) { target = e.target; bar.classList.add('show'); place(); } });
+  document.addEventListener('focusout', () => setTimeout(() => { if (!document.activeElement || !document.activeElement.matches(NUM_SEL)) { bar.classList.remove('show'); target = null; } }, 150));
+  window.visualViewport && ['resize', 'scroll'].forEach(ev => visualViewport.addEventListener(ev, place));
+  bar.addEventListener('pointerdown', (e) => {
+    const b = e.target.closest('[data-op]'); if (!b || !target) return; e.preventDefault();
+    const k = b.dataset.op;
+    if (k === '=') { target._calc && target._calc(); return; }
+    const ch = k === '−' ? '-' : k; const st = target.selectionStart ?? target.value.length, en = target.selectionEnd ?? st;
+    target.setRangeText(ch, st, en, 'end'); target.dispatchEvent(new Event('input', { bubbles: true }));
   });
 }
 function confirmBox(msg) { return window.confirm(msg); }
@@ -353,8 +378,12 @@ function render() {
    지출 폼 (입력 화면·수정 모달 공용)
    ========================================================= */
 function catOptions(sel) { return cats().map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>${h(c.name)}</option>`).join('') + `<option value="__new">＋ 새로 입력</option>`; }
-function payOptions(sel) { return cards().map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>💳 ${h(cardLabel(c))}</option>`).join('') + otherPays().map(p => `<option value="${p.id}" ${p.id === sel ? 'selected' : ''}>${h(p.name)}</option>`).join('') + `<option value="__newpay">＋ 결제수단 추가</option>`; }
-function merchOptions(sel) { return `<option value="">구매처 선택</option>` + merchants().map(m => `<option value="${m.id}" ${m.id === sel ? 'selected' : ''}>${h(m.name)}</option>`).join('') + `<option value="__new">＋ 새 구매처</option>`; }
+function payOptions(sel) {
+  const known = [...cards(), ...otherPays()].some(p => p.id === sel);
+  const gone = sel && !known && S.items.get(sel) ? `<option value="${sel}" selected>${h(S.items.get(sel).type === 'card' ? cardLabel(S.items.get(sel)) : S.items.get(sel).name)} (삭제됨)</option>` : '';
+  return gone + cards().map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>💳 ${h(cardLabel(c))}</option>`).join('') + otherPays().map(p => `<option value="${p.id}" ${p.id === sel ? 'selected' : ''}>${h(p.name)}</option>`).join('') + `<option value="__newpay">＋ 결제수단 추가</option>`;
+}
+function merchOptions(sel, keepName) { const gone = sel && !get(sel) && sel !== '__new' ? `<option value="${h(sel)}" selected>${h(keepName || S.items.get(sel)?.name || '(삭제된 구매처)')} (삭제됨)</option>` : ''; return `<option value="">구매처 선택</option>` + gone + merchants().map(m => `<option value="${m.id}" ${m.id === sel ? 'selected' : ''}>${h(m.name)}</option>`).join('') + `<option value="__new">＋ 새 구매처</option>`; }
 /* 내 생활 주제 (설정에서 바꿀 수 있어요) — 30대 직장인 남성의 일반적인 소비 기준 */
 const DEFAULT_TOPICS = ['식비·장보기', '외식·배달', '카페·간식', '주거·관리비', '공과금·세금', '통신·구독', '교통', '차량·주유', '생활용품', '의류·미용', '건강·의료', '운동·취미', '여행·문화', '자기계발', '경조사·선물', '모임·데이트', '헌금·후원', '보험·금융', '기타'];
 /* 구매처를 안 넣었을 때 카드 혜택 계산에 쓸 업종 */
@@ -365,6 +394,19 @@ function methodChips(sel, open) {
   const chip = (m) => `<button type="button" class="chip ${m === sel ? 'on' : ''}" data-mth="${h(m)}">${h(m)}</button>`;
   return main.map(chip).join('') + `<button type="button" class="chip ${inEtc ? 'on' : ''}" data-mth="__more">${inEtc && !open ? '기타: ' + h(sel) : '기타'} ${open ? '▴' : '▾'}</button>`
     + (open ? `<span style="flex-basis:100%;height:0"></span>` + etc.map(chip).join('') + `<button type="button" class="chip" data-mth="__new" title="결제 방법 추가">＋ 추가</button>` : '');
+}
+const MAIN_IND = ['일반', '마트/식료품', '편의점', '온라인쇼핑', '음식점', '배달', '카페', '주유', '통신'];   // 바로 보이는 업종, 나머지는 [기타]
+function indChips(sel, open) {
+  const all = settings().industries; const main = all.filter(i => MAIN_IND.includes(i)); const etc = all.filter(i => !MAIN_IND.includes(i)); const inEtc = etc.includes(sel);
+  const chip = (i) => `<button type="button" class="chip ${i === sel ? 'on' : ''}" data-ind="${h(i)}">${h(i)}</button>`;
+  return main.map(chip).join('') + `<button type="button" class="chip ${inEtc ? 'on' : ''}" data-ind="__more">${inEtc && !open ? '기타: ' + h(sel) : '기타'} ${open ? '▴' : '▾'}</button>`
+    + (open ? `<span style="flex-basis:100%;height:0"></span>` + etc.map(chip).join('') + `<button type="button" class="chip" data-ind="__new">＋ 추가</button>` : '');
+}
+function guessIndustry(root) {
+  const v = (n) => $(`[name=${n}]`, root)?.value ?? '';
+  const m = get(v('merchantId')); if (m?.industry) return m.industry;
+  if (get(v('categoryId'))?.kind === 'kream') return get('mer_kream')?.industry || '온라인쇼핑';
+  return TOPIC_IND[v('topic')] || '일반';
 }
 function catChips(sel) { return cats().map(c => `<button type="button" class="chip catchip ${c.id === sel ? 'on' : ''}" data-cat="${c.id}">${h(c.name)}</button>`).join('') + `<button type="button" class="chip catchip" data-cat="__new" title="분류 추가">＋</button>`; }
 function topicChips(sel) { return topics().map(t => `<button type="button" class="chip ${t === sel ? 'on' : ''}" data-topic="${h(t)}">${h(t)}</button>`).join('') + `<button type="button" class="chip" data-topic="__new" title="주제 추가">＋</button>`; }
@@ -378,9 +420,10 @@ function expenseFormHTML(e) {
     <label class="f grow"><span>결제수단</span><select name="payId">${payOptions(e.payId)}</select></label>
   </div>
   <div class="row" data-method style="margin-top:10px;${isCard ? '' : 'display:none'}"><div class="f grow"><span>결제 방법</span><div class="chips" data-methodchips>${methodChips(e.method || '일반')}</div><input type="hidden" name="method" value="${h(e.method || '일반')}"></div></div>
+  <div class="row" data-indrow style="margin-top:10px;${isCard ? '' : 'display:none'}"><div class="f grow"><span>업종 <span class="muted small">(카드 혜택·실적 계산용)</span></span><div class="chips" data-indchips>${indChips(industryOf(e) === '기타' && !e.industry ? '일반' : industryOf(e))}</div><input type="hidden" name="industry" value="${h(e.industry || (industryOf(e) === '기타' ? '일반' : industryOf(e)))}"></div></div>
   <div class="row" data-topicrow style="margin-top:10px;${life ? '' : 'display:none'}"><div class="f grow"><span>주제 <span class="muted small">(통계에 쓰여요)</span></span><div class="chips" data-topicchips>${topicChips(e.topic)}</div><input type="hidden" name="topic" value="${h(e.topic || '')}"></div></div>
   <div class="row" style="margin-top:10px">
-    <label class="f grow" data-merrow style="${kr ? 'display:none;' : ''}${life ? 'order:5;' : ''}"><span data-merlbl>${life ? '구매처 <span class="muted small">(선택)</span>' : '구매처'}</span><select name="merchantId">${merchOptions(kr ? (e.merchantId || 'mer_kream') : e.merchantId)}</select></label>
+    <label class="f grow" data-merrow style="${kr ? 'display:none;' : ''}${life ? 'order:5;' : ''}"><span data-merlbl>${life ? '구매처 <span class="muted small">(선택)</span>' : '구매처'}</span><select name="merchantId">${merchOptions(kr ? (e.merchantId || 'mer_kream') : e.merchantId, e.merchantName)}</select></label>
     <label class="f grow"><span data-itemlbl>${life ? '세부사항' : '품목'}</span><input name="item" value="${h(e.item || '')}" placeholder="${life ? '예: 점심 김치찌개' : ''}"></label>
     <label class="f" style="max-width:190px"><span>금액 <span class="muted small">(취소는 -)</span></span><input class="amt" name="amount" inputmode="numeric" value="${e.amount ? (e.amount < 0 ? '-' : '') + fmtInt(Math.abs(e.amount)) : ''}" required></label>
   </div>
@@ -399,7 +442,7 @@ function expenseFormHTML(e) {
   <div data-sang style="${tech ? '' : 'display:none'}">
   <div class="row" style="margin-top:10px">
     <label class="f" data-sold style="max-width:170px;${kr ? '' : 'display:none'}"><span>판매일 <span class="muted small">(비우면 구매일)</span></span><input type="date" name="soldDate" value="${e.soldDate || ''}"></label>
-    <label class="f grow"><span data-l1>${kr ? '정산 (예정) 금액' : '현금화 수령액'}</span><input class="amt" name="cashout" inputmode="text" value="${fmtInt(e.cashout)}" placeholder="예: 830000+5000"></label>
+    <label class="f grow"><span data-l1>${kr ? '정산 (예정) 금액' : '현금화 수령액'}</span><input class="amt" name="cashout" inputmode="numeric" value="${fmtInt(e.cashout)}" placeholder="예: 830000+5000"></label>
     <label class="f" data-sdate style="max-width:180px;${kr ? '' : 'display:none'}"><span>정산 예정일 <span class="muted small">(비우면 익영업일)</span></span><input type="date" name="settleDate" value="${e.settleDate || ''}"></label>
     <label class="f" style="max-width:160px"><span>기타 비용 <span class="muted small">(있을 때만)</span></span><input class="amt" name="extraCost" inputmode="numeric" value="${fmtInt(e.extraCost)}"></label>
   </div>
@@ -450,14 +493,14 @@ function bindExpenseForm(root) {
     let id = b.dataset.cat;
     if (id === '__new') { const c = await newCategory(); if (!c) return; id = c.id; $('[data-catchips]', root).innerHTML = catChips(id); bindCats(); }
     fCat.value = id; $$('[data-cat]', root).forEach(x => x.classList.toggle('on', x.dataset.cat === id));
-    applyCatLayout(root); fCat.dispatchEvent(new Event('change'));
+    applyCatLayout(root); root._autoInd && root._autoInd(); fCat.dispatchEvent(new Event('change'));
   });
   bindCats();
   const bindTopics = () => $$('[data-topic]', root).forEach(b => b.onclick = async () => {
     let t = b.dataset.topic;
     if (t === '__new') { const n = prompt('새 주제 이름'); if (!n || !n.trim()) return; t = n.trim(); const st = settings(); st.topics = [...topics()]; if (!st.topics.includes(t)) st.topics.splice(Math.max(0, st.topics.length - 1), 0, t); await save(st); }
     else if (fTopic.value === t) t = '';
-    fTopic.value = t; $('[data-topicchips]', root).innerHTML = topicChips(t); bindTopics();
+    fTopic.value = t; $('[data-topicchips]', root).innerHTML = topicChips(t); bindTopics(); root._autoInd && root._autoInd();
   });
   bindTopics();
   const fMth = $('[name=method]', root);
@@ -469,13 +512,25 @@ function bindExpenseForm(root) {
     mOpen = false; fMth.value = m; $('[data-methodchips]', root).innerHTML = methodChips(m, false); bindMethods(); fMth.dispatchEvent(new Event('change'));
   });
   bindMethods();
+  const fInd = $('[name=industry]', root); let iOpen = false;
+  root.dataset.indManual = root.dataset.editId ? '1' : '';   // 수정할 땐 저장된 업종 유지, 새로 입력할 땐 구매처·주제·분류로 자동 추천
+  const setInd = (i, manual) => { fInd.value = i; if (manual) root.dataset.indManual = '1'; $('[data-indchips]', root).innerHTML = indChips(i, iOpen); bindInds(); fInd.dispatchEvent(new Event('change')); };
+  const bindInds = () => $$('[data-ind]', root).forEach(b => b.onclick = async () => {
+    let i = b.dataset.ind;
+    if (i === '__more') { iOpen = !iOpen; $('[data-indchips]', root).innerHTML = indChips(fInd.value, iOpen); bindInds(); return; }
+    if (i === '__new') { const n = prompt('새 업종 이름 (예: 약국, 영화관)'); if (!n || !n.trim()) return; i = n.trim(); const st = settings(); if (!st.industries.includes(i)) { st.industries.push(i); await save(st); } }
+    iOpen = false; setInd(i, true);
+  });
+  bindInds();
+  root._autoInd = () => { if (!root.dataset.indManual) { iOpen = false; setInd(guessIndustry(root), false); } };
   if (!fCat.value || !get(fCat.value)) { const first = cats()[0]; if (first) { fCat.value = first.id; $$('[data-cat]', root).forEach(x => x.classList.toggle('on', x.dataset.cat === first.id)); } }
-  applyCatLayout(root);
+  applyCatLayout(root); root._autoInd();
   fPay.dataset.prev = fPay.value;
   fPay.addEventListener('change', async () => {
     if (fPay.value === '__newpay') { const p = await newPayDialog(); fPay.innerHTML = payOptions(p ? p.id : fPay.dataset.prev); fPay.dispatchEvent(new Event('input')); }
     fPay.dataset.prev = fPay.value;
     $('[data-method]', root).style.display = get(fPay.value)?.type === 'card' ? '' : 'none';
+    $('[data-indrow]', root).style.display = get(fPay.value)?.type === 'card' ? '' : 'none';
     formExtras(root); techPreview(root);
   });
   const upd = () => { formExtras(root); techPreview(root); };
@@ -483,7 +538,7 @@ function bindExpenseForm(root) {
   upd();
   fMer.addEventListener('change', async () => {
     if (fMer.value === '__new') { const m = await newMerchantDialog(); fMer.innerHTML = merchOptions(m ? m.id : fMer.dataset.prev); }
-    fMer.dataset.prev = fMer.value; fMer.dataset.auto = '';
+    fMer.dataset.prev = fMer.value; fMer.dataset.auto = ''; root._autoInd && root._autoInd();
   });
 }
 function readExpenseForm(root, base = {}) {
@@ -494,10 +549,11 @@ function readExpenseForm(root, base = {}) {
   if (!amount) throw new Error('금액을 입력하세요.');
   const kind = get(v('categoryId'))?.kind;
   let m = get(v('merchantId')); if (kind === 'kream' && !m) m = get('mer_kream');
+  const keepGone = !m && v('merchantId') && v('merchantId') === base.merchantId;   // 지워진 구매처는 이름을 그대로 유지
   return Object.assign(base, {
     type: 'expense', id: base.id || uid(), date: v('date'), categoryId: v('categoryId'), payId: v('payId'),
-    method: get(v('payId'))?.type === 'card' ? v('method') : '', merchantId: m ? m.id : '', merchantName: m ? m.name : (kind === 'kream' ? 'KREAM' : ''),
-    topic: kind === 'life' ? v('topic') : '',
+    method: get(v('payId'))?.type === 'card' ? v('method') : '', merchantId: m ? m.id : keepGone ? base.merchantId : '', merchantName: m ? m.name : keepGone ? base.merchantName : (kind === 'kream' ? 'KREAM' : ''),
+    topic: kind === 'life' ? v('topic') : '', industry: v('industry') || '',
     item: v('item').trim(), amount, memo: v('memo').trim(), cashout: numx(v('cashout')), extraCost: numx(v('extraCost')), soldDate: v('soldDate'), settleDate: v('settleDate'),
     ptRate: v('ptRate').trim(), ptBase: numx(v('ptBase')),
     inst: get(v('payId'))?.type === 'card' ? (num(v('inst')) || 1) : 1, instFree: !!$('[data-instfree]', root)?.classList.contains('on'), instRate: v('instRate').trim(),
@@ -598,11 +654,12 @@ const VIEWS = {};
 VIEWS.input = {
   html() {
     const last = JSON.parse(localStorage.getItem('gg_lastentry') || '{}');
-    const base = { date: last.date || today(), categoryId: get(last.categoryId) ? last.categoryId : (get('cat_life') ? 'cat_life' : cats()[0]?.id), payId: last.payId || cards()[0]?.id || 'cash', method: '일반' };
+    const base = { date: last.date || today(), categoryId: get(S.entryCat) ? S.entryCat : get(last.categoryId) ? last.categoryId : (get('cat_life') ? 'cat_life' : cats()[0]?.id), payId: last.payId || cards()[0]?.id || 'cash', method: '일반' };
     const recent = S.entryMode === 'expense' ? [] : list('income').sort((a, b) => b.date.localeCompare(a.date)).slice(0, 12);
     const overdue = events().filter(ev => evCalc(ev).status === '확인 필요');
     const ny = String(+today().slice(0, 4) + 1); const needHol = today().slice(5, 7) === '12' && !(settings().holidays || []).some(x => x.date.startsWith(ny));
-    return `<h1>입력</h1>${needHol ? `<div class="hint">📅 ${ny}년 공휴일이 아직 없어요. 크림 정산일·카드 결제일 계산에 쓰여요. <button class="btn sm" data-nav="settings">설정에서 추가</button></div>` : ''}${overdue.length ? `<div class="hint" style="border-color:var(--bad);background:var(--bad-soft)">🎁 지급 예정일이 지난 이벤트가 <b>${overdue.length}건</b> 있어요: ${overdue.map(ev => h(ev.name)).join(', ')} <button class="btn sm" data-nav="events">확인하기</button></div>` : ''}
+    const missN = list('expense').filter(e => missingOf(e).length).length;
+    return `<h1>입력</h1>${missN ? `<div class="hint">🔧 정보가 비어 있는 예전 입력 건이 <b>${missN}건</b> 있어요 (결제 방법·업종·주제·정산 금액). <button class="btn sm" data-gofix>보완하기</button></div>` : ''}${needHol ? `<div class="hint">📅 ${ny}년 공휴일이 아직 없어요. 크림 정산일·카드 결제일 계산에 쓰여요. <button class="btn sm" data-nav="settings">설정에서 추가</button></div>` : ''}${overdue.length ? `<div class="hint" style="border-color:var(--bad);background:var(--bad-soft)">🎁 지급 예정일이 지난 이벤트가 <b>${overdue.length}건</b> 있어요: ${overdue.map(ev => h(ev.name)).join(', ')} <button class="btn sm" data-nav="events">확인하기</button></div>` : ''}
     <div class="panel">
       <div class="toolbar"><div class="seg"><button data-mode="expense" class="${S.entryMode === 'expense' ? 'on' : ''}">지출</button><button data-mode="income" class="${S.entryMode === 'income' ? 'on' : ''}">수입 (내 생활)</button></div>
       <span class="sub small">Enter로 저장 · 저장 후 날짜·분류·결제수단은 그대로 유지돼요</span></div>
@@ -614,6 +671,7 @@ VIEWS.input = {
   },
   mount(root) {
     $$('[data-mode]', root).forEach(b => b.onclick = () => { S.entryMode = b.dataset.mode; render(); });
+    const gf = $('[data-gofix]', root); if (gf) gf.onclick = () => fixerDialog();
     const form = $('#entry', root);
     if (S.entryMode === 'expense') {
       bindExpenseForm(form);
@@ -629,7 +687,8 @@ VIEWS.input = {
         const mo = $('[data-more]', box); if (mo) mo.onclick = (ev) => { ev.preventDefault(); S.f = { month: '', cat: cid }; go('list'); };
         bindRowActions(box);
       };
-      $('[name=categoryId]', form).addEventListener('change', drawRecent);
+      $('[name=categoryId]', form).addEventListener('change', () => { S.entryCat = $('[name=categoryId]', form).value; drawRecent(); });
+      S.refreshRecent = drawRecent;
       drawRecent();
     }
     form.addEventListener('submit', async (ev) => {
@@ -640,7 +699,7 @@ VIEWS.input = {
           const dup = list('expense').find(x => x.date === e.date && x.amount === e.amount && x.payId === e.payId && (x.merchantId || '') === (e.merchantId || ''));
           if (dup && !confirmBox(`같은 날짜·결제수단·구매처·금액의 지출이 이미 있어요.\n(${fmtDate(dup.date)} ${merchName(dup)} ${won(dup.amount)}${dup.item ? ' · ' + dup.item : ''})\n그래도 저장할까요?`)) return;
           await save(e);
-          localStorage.setItem('gg_lastentry', JSON.stringify({ date: e.date, categoryId: e.categoryId, payId: e.payId }));
+          localStorage.setItem('gg_lastentry', JSON.stringify({ date: e.date, categoryId: e.categoryId, payId: e.payId })); S.entryCat = e.categoryId;
           const hit = eventHitMessage(e); toast(hit || `저장: ${catName(e.categoryId)} · ${merchName(e) !== '-' ? merchName(e) : (e.item || payName(e.payId))} ${won(e.amount)}`);
         } else {
           const i = readIncomeForm(form); await save(i);
@@ -696,7 +755,7 @@ function bindRowActions(root) {
     const rs = list('receipt').filter(r => r.expenseIds.includes(it.id)); const orphans = rs.filter(r => r.expenseIds.length === 1);
     const delFiles = orphans.length && confirmBox(`이 건에만 연결된 영수증 ${orphans.length}개가 있어요. 영수증 파일도 같이 삭제할까요?\n(취소를 누르면 파일은 남겨 둬요)`);
     for (const r of rs) { if (delFiles && orphans.includes(r)) { await remove(r.id); await delBlob(r.id); } else { r.expenseIds = r.expenseIds.filter(x => x !== it.id); await save(r); } }
-    await remove(it.id); toast('삭제됨'); render();
+    await remove(it.id); toast('삭제됨'); refreshView();
   });
   $$('[data-rview]', root).forEach(b => b.onclick = () => { const id = b.closest('tr').dataset.id; showReceiptsOf(id); });
 }
@@ -713,10 +772,10 @@ function editExpense(id) {
           const bill = billMap().get(id); const before = e.amount;
           const draft = readExpenseForm($('#eform', box), { ...e });
           if (bill && draft.amount !== before && !confirmBox(`이 건은 청구서 "${bill.title}"에 들어 있어요.\n청구서에는 발행 당시 금액(${won(billAmt(bill, id))})이 그대로 유지되고, 청구서 화면에서 [현재 금액으로 갱신]을 눌러야 바뀌어요.\n수정할까요?`)) return;
-          Object.assign(e, draft); await save(e); closeModal(); toast('수정됨'); render();
+          Object.assign(e, draft); await save(e); closeModal(); toast('수정됨'); refreshView();
         } catch (err) { toast(err.message); }
       };
-      $$('[data-unlink]', box).forEach(b => b.onclick = async () => { const r = get(b.dataset.unlink); r.expenseIds = r.expenseIds.filter(x => x !== id); await save(r); b.closest('.badge').remove(); toast('영수증 연결 해제'); render(); });
+      $$('[data-unlink]', box).forEach(b => b.onclick = async () => { const r = get(b.dataset.unlink); r.expenseIds = r.expenseIds.filter(x => x !== id); await save(r); b.closest('.badge').remove(); toast('영수증 연결 해제'); refreshView(); });
     }
   });
 }
@@ -764,7 +823,7 @@ VIEWS.list = {
     </div>
     <div class="panel">
       <div class="toolbar">
-        <button class="btn pri" data-upload>📎 영수증 업로드</button><button class="btn" data-recon>📑 명세서 대조</button>
+        <button class="btn pri" data-upload>📎 영수증 업로드</button><button class="btn" data-recon>📑 명세서 대조</button>${(() => { const n = list('expense').filter(e => missingOf(e).length).length; return `<button class="btn ${n ? 'danger' : ''}" data-fixer>🔧 정보 보완${n ? ` ${n}건` : ''}</button>`; })()}
         <button class="btn" data-mkbill ${S.sel.size ? '' : 'disabled'}>선택 건으로 청구서 만들기</button>
         <span class="sum">${S.sel.size ? `선택 ${S.sel.size}건 <b>${won(selTot)}</b> · ` : ''}${rows.length}건 합계 <b>${won(tot)}</b></span>
       </div>
@@ -779,6 +838,7 @@ VIEWS.list = {
     const all = $('[data-selall]', root); if (all) all.onchange = () => { const ids = filteredExpenses().map(e => e.id); all.checked ? ids.forEach(i => S.sel.add(i)) : ids.forEach(i => S.sel.delete(i)); render(); };
     $('[data-upload]', root).onclick = () => receiptUploadDialog([...S.sel]);
     $('[data-recon]', root).onclick = () => reconcileDialog();
+    $('[data-fixer]', root).onclick = () => fixerDialog();
     $('[data-mkbill]', root).onclick = () => {
       const exps = [...S.sel].map(get).filter(Boolean);
       const catsSel = [...new Set(exps.map(e => e.categoryId))];
@@ -789,6 +849,51 @@ VIEWS.list = {
     bindRowActions(root);
   }
 };
+
+/* ---------- 정보 보완: 새로 생긴 항목이 비어 있는 예전 입력 건 ---------- */
+const MISS_LABEL = { method: '결제 방법', industry: '업종', topic: '주제', cashout: '정산 금액' };
+function missingOf(e) {
+  if (e.amount < 0) return [];   // 취소 건은 제외
+  const out = []; const card = get(e.payId)?.type === 'card' || S.items.get(e.payId)?.type === 'card'; const k = get(e.categoryId)?.kind;
+  if (card && !e.method) out.push('method');
+  if (card && !e.industry) out.push('industry');
+  if (k === 'life' && !e.topic) out.push('topic');
+  if (TECH_KINDS.includes(k) && !e.cashout) out.push('cashout');
+  return out;
+}
+function fixerDialog() {
+  let only = '';
+  const box = openModal(mhd('🔧 정보 보완') + `<div class="hint">새로 생긴 항목(결제 방법·업종·주제·정산 금액)이 비어 있는 예전 입력 건이에요. 칸을 고르면 <b>바로 저장</b>되고, 다 채운 건은 목록에서 빠져요.</div><div data-body></div>`, { wide: true, onClose: () => render() });
+  const sel = (e, key) => {
+    if (key === 'method') return `<select data-fx="method" data-id="${e.id}"><option value="">결제 방법</option>${methods().map(m => `<option>${h(m)}</option>`).join('')}</select>`;
+    if (key === 'industry') { const g = e.industry || get(e.merchantId)?.industry || TOPIC_IND[e.topic] || ''; return `<select data-fx="industry" data-id="${e.id}"><option value="">업종${g ? ` (추천: ${h(g)})` : ''}</option>${settings().industries.map(i => `<option>${h(i)}</option>`).join('')}</select>`; }
+    if (key === 'topic') return `<select data-fx="topic" data-id="${e.id}"><option value="">주제</option>${topics().map(t => `<option>${h(t)}</option>`).join('')}</select>`;
+    if (key === 'cashout') return `<input class="amt" inputmode="numeric" placeholder="정산 금액" style="width:130px" data-fx="cashout" data-id="${e.id}">`;
+  };
+  const draw = () => {
+    const all = expenses().map(e => ({ e, miss: missingOf(e) })).filter(x => x.miss.length);
+    const cnt = {}; all.forEach(x => x.miss.forEach(k => cnt[k] = (cnt[k] || 0) + 1));
+    const rows = all.filter(x => !only || x.miss.includes(only));
+    $('[data-body]', box).innerHTML = !all.length ? '<div class="empty">🎉 비어 있는 정보가 없어요</div>' : `
+      <div class="toolbar"><span class="chip ${only ? '' : 'on'}" data-only="">전체 ${all.length}건</span>${Object.keys(MISS_LABEL).filter(k => cnt[k]).map(k => `<span class="chip ${only === k ? 'on' : ''}" data-only="${k}">${MISS_LABEL[k]} 없음 ${cnt[k]}</span>`).join('')}
+        <span class="sum"><button class="btn sm" data-autofill>결제 방법·업종 추천값으로 한 번에 채우기</button></span></div>
+      <div class="tablewrap" style="max-height:58vh"><table><thead><tr><th>날짜</th><th>분류</th><th>결제수단</th><th>구매처·내용</th><th class="n">금액</th><th>채울 항목</th><th></th></tr></thead><tbody>
+      ${rows.map(({ e, miss }) => `<tr><td>${fmtDate(e.date)}</td><td>${h(catName(e.categoryId))}</td><td>${h(payName(e.payId))}</td><td>${h(merchName(e))} <span class="muted small">${h(e.item)}</span></td><td class="n">${won(e.amount)}</td>
+        <td><div style="display:flex;gap:6px;flex-wrap:wrap">${miss.map(k => sel(e, k)).join('')}</div></td><td><button class="btn sm" data-full="${e.id}">전체 수정</button></td></tr>`).join('')}
+      </tbody></table></div>
+      <p class="small sub">"한 번에 채우기"는 결제 방법을 <b>일반</b>으로, 업종을 구매처·주제로 추정한 값(없으면 <b>일반</b>)으로 채워요. 주제와 정산 금액은 직접 골라 주세요.</p>`;
+    bindAmount(box);
+    $$('[data-only]', box).forEach(c => c.onclick = () => { only = c.dataset.only; draw(); });
+    $$('select[data-fx]', box).forEach(el => el.onchange = async () => { if (!el.value) return; const e = get(el.dataset.id); e[el.dataset.fx] = el.value; await save(e); toast(`${MISS_LABEL[el.dataset.fx]}: ${el.value}`); draw(); });
+    $$('input[data-fx]', box).forEach(el => el.addEventListener('change', async () => { const v = numx(el.value); if (!v) return; const e = get(el.dataset.id); e.cashout = v; await save(e); toast(`정산 금액 ${won(v)} 저장`); draw(); }));
+    $$('[data-full]', box).forEach(b => b.onclick = () => { editExpense(b.dataset.full); const top = modalStack[modalStack.length - 1]; const oc = top.onClose; top.onClose = () => { oc && oc(); draw(); }; });
+    const af = $('[data-autofill]', box); if (af) af.onclick = async () => {
+      const ch = []; expenses().forEach(e => { const miss = missingOf(e); if (!miss.includes('method') && !miss.includes('industry')) return; if (miss.includes('method')) e.method = '일반'; if (miss.includes('industry')) e.industry = get(e.merchantId)?.industry || TOPIC_IND[e.topic] || (get(e.categoryId)?.kind === 'kream' ? '온라인쇼핑' : '일반'); ch.push(e); });
+      if (!ch.length) return; if (!confirmBox(`${ch.length}건의 결제 방법·업종을 추천값으로 채울까요?`)) return; await saveMany(ch); toast(`${ch.length}건 채웠어요`); draw();
+    };
+  };
+  draw();
+}
 
 /* ---------- 영수증 ---------- */
 async function compressImage(file) {
@@ -1875,7 +1980,7 @@ function reconcileDialog() {
   await loadAll(); await seed();
   if (navigator.storage?.persist) navigator.storage.persist().catch(() => { });
   if ('serviceWorker' in navigator && location.protocol.startsWith('http')) navigator.serviceWorker.register('sw.js', { updateViaCache: 'none' }).catch(() => { });
-  render();
+  render(); setupOpBar();
   // 자동 동기화: 켤 때 · 앱으로 돌아올 때 · 인터넷이 다시 연결될 때
   setTimeout(() => autoSync('start'), 800);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') autoSync('visible'); });
