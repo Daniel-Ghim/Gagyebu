@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2026.12.15-31';
+const APP_VERSION = '2026.12.16-1';
 /* =========================================================
    정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
    ========================================================= */
@@ -18,7 +18,6 @@ const thisMonth = () => ym(today());
 const addMonth = (m, k) => { let [y, mo] = m.split('-').map(Number); mo += k; while (mo < 1) { mo += 12; y--; } while (mo > 12) { mo -= 12; y++; } return `${y}-${String(mo).padStart(2, '0')}`; };
 const prevMonth = (m) => addMonth(m, -1);
 const monthLabel = (m) => { const [y, mo] = m.split('-'); return `${y}년 ${Number(mo)}월`; };
-const monthsBetween = (a, b) => { const out = []; let m = a; let guard = 0; while (m <= b && guard++ < 240) { out.push(m); m = addMonth(m, 1); } return out; };
 /* 기본 공휴일(2026~2027). 실제로는 설정 → 공휴일 목록을 써요 (매년 추가 가능) */
 const DEFAULT_HOL = [['2026-01-01', '신정'], ['2026-02-16', '설날 연휴'], ['2026-02-17', '설날'], ['2026-02-18', '설날 연휴'], ['2026-03-01', '삼일절'], ['2026-03-02', '대체공휴일'], ['2026-05-05', '어린이날'], ['2026-05-24', '부처님오신날'], ['2026-05-25', '대체공휴일'], ['2026-06-03', '지방선거'], ['2026-06-06', '현충일'], ['2026-08-15', '광복절'], ['2026-08-17', '대체공휴일'], ['2026-09-24', '추석 연휴'], ['2026-09-25', '추석'], ['2026-09-26', '추석 연휴'], ['2026-10-03', '개천절'], ['2026-10-05', '대체공휴일'], ['2026-10-09', '한글날'], ['2026-12-25', '성탄절'],
   ['2027-01-01', '신정'], ['2027-02-06', '설날 연휴'], ['2027-02-07', '설날'], ['2027-02-08', '설날 연휴'], ['2027-02-09', '대체공휴일'], ['2027-03-01', '삼일절'], ['2027-05-05', '어린이날'], ['2027-05-13', '부처님오신날'], ['2027-06-06', '현충일'], ['2027-08-15', '광복절'], ['2027-08-16', '대체공휴일'], ['2027-09-14', '추석 연휴'], ['2027-09-15', '추석'], ['2027-09-16', '추석 연휴'], ['2027-10-03', '개천절'], ['2027-10-04', '대체공휴일'], ['2027-10-09', '한글날'], ['2027-10-11', '대체공휴일'], ['2027-12-25', '성탄절'], ['2027-12-27', '대체공휴일']].map(([date, name]) => ({ date, name }));
@@ -29,7 +28,9 @@ const dstr = (dt) => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2
 const isBizDay = (d) => { const w = new Date(d + 'T00:00:00').getDay(); return w !== 0 && w !== 6 && !holSet().has(d) && !FIXED_HOL.includes(d.slice(5)); };
 const addDays = (d, n) => { const dt = new Date(d + 'T00:00:00'); dt.setDate(dt.getDate() + n); return dstr(dt); };
 const monthDiff = (a, b) => { const [ay, am] = a.split('-').map(Number), [by, bm] = b.split('-').map(Number); return (by - ay) * 12 + (bm - am); };
-function nextBizDay(d) { const dt = new Date((d || today()) + 'T00:00:00'); for (let i = 0; i < 30; i++) { dt.setDate(dt.getDate() + 1); const s = dstr(dt); if (isBizDay(s)) return s; } return d; }
+/* 다음·이전 영업일 (주말·공휴일 건너뜀) */
+function stepBizDay(d, dir) { const dt = new Date((d || today()) + 'T00:00:00'); for (let i = 0; i < 30; i++) { dt.setDate(dt.getDate() + dir); const s = dstr(dt); if (isBizDay(s)) return s; } return d; }
+const nextBizDay = (d) => stepBizDay(d, 1), prevBizDay = (d) => stepBizDay(d, -1);
 const fmtDate = (d) => d ? d.slice(2).replace(/-/g, '.') : '';
 
 const DEFAULT_METHODS = ['일반', '네이버페이', '카카오페이', '토스페이', '카드사페이', '페이코'];
@@ -42,7 +43,14 @@ const GIFT_INDUSTRY = '상품권';
 
 /* ---------- 저장소 (IndexedDB) ---------- */
 let idb;
-const S = { items: new Map(), view: 'input', sel: new Set(), f: {}, billId: null, entryMode: 'expense', cardMonth: thisMonth(), sumMonth: thisMonth(), stMonth: thisMonth(), billFilter: 'open' };
+/* 저장된 항목 모음: 바뀔 때마다 번호(ver)가 올라가서, 종류별 목록은 바뀐 뒤 처음 한 번만 다시 모음 */
+class ItemMap extends Map {
+  constructor(it) { super(it); this.ver = 0; this.byType = null; this.at = -1; }
+  set(k, v) { this.ver++; return super.set(k, v); }
+  delete(k) { this.ver++; return super.delete(k); }
+  clear() { this.ver++; return super.clear(); }
+}
+const S = { items: new ItemMap(), view: 'input', sel: new Set(), f: {}, billId: null, entryMode: 'expense', cardMonth: thisMonth(), sumMonth: thisMonth(), stMonth: thisMonth(), billFilter: 'open' };
 
 function openDB() {
   return new Promise((res, rej) => {
@@ -54,7 +62,7 @@ function openDB() {
 function tx(store, mode, fn) {
   return new Promise((res, rej) => { const t = idb.transaction(store, mode); const st = t.objectStore(store); const out = fn(st); t.oncomplete = () => res(out instanceof IDBRequest ? out.result : out); t.onerror = () => rej(t.error); });
 }
-async function loadAll() { const all = await tx('items', 'readonly', st => st.getAll()); S.items = new Map(all.map(i => [i.id, i])); }
+async function loadAll() { const all = await tx('items', 'readonly', st => st.getAll()); S.items = new ItemMap(all.map(i => [i.id, i])); }
 async function save(item, keepTime) { if (!keepTime) item.updatedAt = Date.now(); if (!item.createdAt) item.createdAt = Date.now(); S.items.set(item.id, item); await tx('items', 'readwrite', st => st.put(item)); markDirty(); return item; }
 async function saveMany(items) { const now = Date.now(); await tx('items', 'readwrite', st => { items.forEach(i => { i.updatedAt = now; if (!i.createdAt) i.createdAt = now; S.items.set(i.id, i); st.put(i); }); }); markDirty(); }
 async function remove(id) { const it = S.items.get(id); if (!it) return; it.deleted = true; await save(it); }
@@ -64,7 +72,11 @@ async function delBlob(id) { await tx('blobs', 'readwrite', st => st.delete(id))
 let _dirtyTimer = null;
 function markDirty() { localStorage.setItem('gg_dirty', '1'); updateSyncLabel(); clearTimeout(_dirtyTimer); _dirtyTimer = setTimeout(() => autoSync('save'), 5000); }
 
-const list = (type) => [...S.items.values()].filter(i => i.type === type && !i.deleted);
+function list(type) {
+  const m = S.items;
+  if (m.at !== m.ver || !m.byType) { m.byType = new Map(); for (const i of m.values()) { if (i.deleted) continue; let a = m.byType.get(i.type); if (!a) m.byType.set(i.type, a = []); a.push(i); } m.at = m.ver; }
+  return [...(m.byType.get(type) || [])];   // 복사본을 돌려줘서 정렬해도 원본은 그대로
+}
 const get = (id) => { const i = S.items.get(id); return i && !i.deleted ? i : null; };
 const settings = () => S.items.get('settings');
 
@@ -128,7 +140,7 @@ const cards = () => list('card').sort((a, b) => cardLabel(a).localeCompare(cardL
 const otherPays = () => [...FIXED_PAY, ...list('paymethod').sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))];
 const payName = (id) => { const f = FIXED_PAY.find(p => p.id === id); if (f) return f.name; const it = get(id); return it ? (it.type === 'card' ? cardLabel(it) : it.name) : '-'; };
 /* 최근에 입력한 순서: 입력(저장)한 시각 기준으로 매번 새로 계산 */
-function recentRank(field) { const m = new Map(); [...S.items.values()].filter(i => i.type === 'expense' && !i.deleted).sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).forEach(e => { const v = e[field]; if (v && !m.has(v)) m.set(v, m.size); }); return m; }
+function recentRank(field) { const m = new Map(); list('expense').sort((a, b) => (b.createdAt || 0) - (a.createdAt || 0)).forEach(e => { const v = e[field]; if (v && !m.has(v)) m.set(v, m.size); }); return m; }
 function byRecent(arr, rank, key = (x) => x) { return arr.map((x, i) => [x, i]).sort((a, b) => (rank.has(key(a[0])) ? rank.get(key(a[0])) : 1e6 + a[1]) - (rank.has(key(b[0])) ? rank.get(key(b[0])) : 1e6 + b[1])).map(x => x[0]); }
 const merchName = (e) => get(e.merchantId)?.name || e.merchantName || e.topic || '-';
 const industryOf = (e) => e.industry || get(e.merchantId)?.industry || (typeof TOPIC_IND !== 'undefined' && TOPIC_IND[e.topic]) || '기타';
@@ -323,9 +335,7 @@ function softRender() {
   render();
 }
 document.addEventListener('focusout', () => setTimeout(() => { if (S.needRender) softRender(); }, 400));
-document.addEventListener('click', e => { if (e.target.closest('[data-authsync]')) runSync({ interactive: true }); });
 const mhd = (t) => `<div class="mhd"><h2>${t}</h2><button class="btn link" data-close>닫기 ✕</button></div>`;
-document.addEventListener('click', e => { if (e.target.closest('[data-close]')) closeModal(); });
 /* 금액 칸 계산식: 830000+5000, 900000-20000, (10000+5000)*2 … 칸을 벗어나거나 Enter를 누르면 계산돼요 */
 function evalExpr(str, keepDecimal) {
   const s = String(str ?? '').replace(/[,\s원]/g, '').replace(/×/g, '*').replace(/÷/g, '/'); let i = 0;
@@ -392,7 +402,12 @@ function updateSyncLabel() {
   const err = localStorage.getItem('gg_syncerr');
   el.innerHTML = (S.needAuth ? '<span style="color:#fbbf24">● 로그인 확인 필요</span><br>' : err ? `<span style="color:#f87171">● 동기화 실패</span><br>` : localStorage.getItem('gg_dirty') ? '● 동기화 대기 중<br>' : '') + (last ? '마지막 동기화<br>' + new Date(+last).toLocaleString('ko-KR') : '아직 동기화 안 함');
 }
-document.addEventListener('click', e => { const b = e.target.closest('[data-nav]'); if (b) go(b.dataset.nav); });
+/* 화면 어디서나 쓰는 단추: 닫기 · 메뉴 이동 · 동기화 로그인 */
+document.addEventListener('click', e => {
+  if (e.target.closest('[data-close]')) return closeModal();
+  const nav = e.target.closest('[data-nav]'); if (nav) return go(nav.dataset.nav);
+  if (e.target.closest('[data-authsync]')) runSync({ interactive: true });
+});
 function go(view) { S.view = view; S.sel.clear(); if (view !== 'bills') S.billId = null; render(); window.scrollTo(0, 0); }
 function render() {
   _benefitCache = null;
@@ -408,13 +423,6 @@ function render() {
 /* =========================================================
    지출 폼 (입력 화면·수정 모달 공용)
    ========================================================= */
-function catOptions(sel) { return cats().map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>${h(c.name)}</option>`).join('') + `<option value="__new">＋ 새로 입력</option>`; }
-function payOptions(sel) {
-  const known = [...cards(), ...otherPays()].some(p => p.id === sel);
-  const gone = sel && !known && S.items.get(sel) ? `<option value="${sel}" selected>${h(S.items.get(sel).type === 'card' ? cardLabel(S.items.get(sel)) : S.items.get(sel).name)} (삭제됨)</option>` : '';
-  return gone + cards().map(c => `<option value="${c.id}" ${c.id === sel ? 'selected' : ''}>💳 ${h(cardLabel(c))}</option>`).join('') + otherPays().map(p => `<option value="${p.id}" ${p.id === sel ? 'selected' : ''}>${h(p.name)}</option>`).join('') + `<option value="__newpay">＋ 결제수단 추가</option>`;
-}
-function merchOptions(sel, keepName) { const gone = sel && !get(sel) && sel !== '__new' ? `<option value="${h(sel)}" selected>${h(keepName || S.items.get(sel)?.name || '(삭제된 구매처)')} (삭제됨)</option>` : ''; return `<option value="">구매처 선택</option>` + gone + merchants().map(m => `<option value="${m.id}" ${m.id === sel ? 'selected' : ''}>${h(m.name)}</option>`).join('') + `<option value="__new">＋ 새 구매처</option>`; }
 /* 내 생활 주제 (설정에서 바꿀 수 있어요) — 30대 직장인 남성의 일반적인 소비 기준 */
 const DEFAULT_TOPICS = ['식비·장보기', '외식·배달', '카페·간식', '주거·관리비', '공과금·세금', '통신·구독', '교통', '차량·주유', '생활용품', '의류·미용', '건강·의료', '운동·취미', '여행·문화', '자기계발', '경조사·선물', '모임·데이트', '헌금·후원', '보험·금융', '기타'];
 /* 구매처를 안 넣었을 때 카드 혜택 계산에 쓸 업종 */
@@ -422,34 +430,32 @@ const TOPIC_IND = { '식비·장보기': '마트/식료품', '외식·배달': '
 const topics = () => settings()?.topics || DEFAULT_TOPICS;
 /* 결제수단 단추: [계좌이체] + 자주 쓰는 카드(입력 건수 순) PAY_MAIN장 + [그 외](나머지 카드·현금·기타 결제수단, 가나다순) */
 const PAY_MAIN = 5;
+/* 단추 묶음 공통 모양: 자주 쓰는 단추 + [기타 ▾] (누르면 나머지가 펼쳐짐) */
+const BREAK = '<span style="flex-basis:100%;height:0"></span>';
+function moreChips(attr, { main, etc, sel, open, word = '기타', id = (x) => x, name = (x) => x, show, tail = '' }) {
+  show = show || ((x) => h(name(x)));
+  const chip = (x) => `<button type="button" class="chip ${id(x) === sel ? 'on' : ''}" data-${attr}="${h(id(x))}">${show(x)}</button>`;
+  const hit = etc.find(x => id(x) === sel);
+  return main.map(chip).join('') + `<button type="button" class="chip ${hit ? 'on' : ''}" data-${attr}="__more">${hit && !open ? word + ': ' + h(name(hit)) : word} ${open ? '▴' : '▾'}</button>`
+    + (open ? BREAK + etc.map(chip).join('') + tail : '');
+}
+const editTail = (attr, what) => `<button type="button" class="chip" data-${attr}="__new" title="${what} 추가">＋ 추가</button><button type="button" class="chip" data-${attr}="__edit" title="${what} 편집">✎ 편집</button>`;
+/* 결제수단: [계좌이체] + 자주 쓰는 카드(입력 건수 순) PAY_MAIN장 + [그 외](나머지 카드·현금·기타 결제수단, 가나다순) */
 function payChips(sel, open) {
   const all = [...cards(), ...otherPays()]; const cnt = {}; list('expense').forEach(e => cnt[e.payId] = (cnt[e.payId] || 0) + 1);
-  const nm = (p) => p.type === 'card' ? cardLabel(p) : p.name;
-  const topCards = cards().map((c, i) => [c, i]).sort((a, b) => (cnt[b[0].id] || 0) - (cnt[a[0].id] || 0) || a[1] - b[1]).map(x => x[0]).slice(0, PAY_MAIN);
-  const transfer = all.find(p => p.id === 'transfer');
-  const main = [transfer, ...topCards].filter(Boolean);
-  const etc = all.filter(p => !main.includes(p)).sort((a, b) => nm(a).localeCompare(nm(b), 'ko'));
   const label = (p) => p.type === 'card' ? '💳 ' + cardLabel(p) : p.name;
-  const chip = (p) => `<button type="button" class="chip ${p.id === sel ? 'on' : ''}" data-pay="${p.id}">${h(label(p))}${cnt[p.id] ? ` <span class="muted small">${cnt[p.id]}</span>` : ''}</button>`;
-  const gone = sel && !all.some(p => p.id === sel) && S.items.get(sel) ? `<button type="button" class="chip on" data-pay="${sel}">${h(payName(sel) !== '-' ? payName(sel) : (S.items.get(sel).type === 'card' ? cardLabel(S.items.get(sel)) : S.items.get(sel).name))} (삭제됨)</button>` : '';
-  const selEtc = etc.find(p => p.id === sel);
-  return gone + main.map(chip).join('') + `<button type="button" class="chip ${selEtc ? 'on' : ''}" data-pay="__more">${selEtc && !open ? '그 외: ' + h(label(selEtc)) : '그 외'} ${open ? '▴' : '▾'}</button>`
-    + (open ? `<span style="flex-basis:100%;height:0"></span>` + etc.map(chip).join('') + `<button type="button" class="chip" data-pay="__newpay">＋ 결제수단 추가</button>` : '');
+  const plain = (p) => p.type === 'card' ? cardLabel(p) : p.name;
+  const topCards = cards().map((c, i) => [c, i]).sort((a, b) => (cnt[b[0].id] || 0) - (cnt[a[0].id] || 0) || a[1] - b[1]).map(x => x[0]).slice(0, PAY_MAIN);
+  const main = [all.find(p => p.id === 'transfer'), ...topCards].filter(Boolean);
+  const etc = all.filter(p => !main.includes(p)).sort((a, b) => plain(a).localeCompare(plain(b), 'ko'));
+  const g = sel && !all.some(p => p.id === sel) ? S.items.get(sel) : null;   // 지워진 결제수단으로 입력된 건을 고칠 때
+  return (g ? `<button type="button" class="chip on" data-pay="${h(sel)}">${h(plain(g))} (삭제됨)</button>` : '')
+    + moreChips('pay', { main, etc, sel, open, word: '그 외', id: p => p.id, name: label, show: p => h(label(p)) + (cnt[p.id] ? ` <span class="muted small">${cnt[p.id]}</span>` : ''), tail: '<button type="button" class="chip" data-pay="__newpay">＋ 결제수단 추가</button>' });
 }
-function methodChips(sel, open) {
-  const all = methods(); const main = all.filter(m => MAIN_METHODS.includes(m)); const etc = byRecent(all.filter(m => !MAIN_METHODS.includes(m)), recentRank('method')); const inEtc = etc.includes(sel);
-  const chip = (m) => `<button type="button" class="chip ${m === sel ? 'on' : ''}" data-mth="${h(m)}">${h(m)}</button>`;
-  return main.map(chip).join('') + `<button type="button" class="chip ${inEtc ? 'on' : ''}" data-mth="__more">${inEtc && !open ? '기타: ' + h(sel) : '기타'} ${open ? '▴' : '▾'}</button>`
-    + (open ? `<span style="flex-basis:100%;height:0"></span>` + etc.map(chip).join('') + `<button type="button" class="chip" data-mth="__new" title="결제 방법 추가">＋ 추가</button><button type="button" class="chip" data-mth="__edit">✎ 편집</button>` : '');
-}
-const MAIN_IND = ['일반', '마트/식료품', '편의점', '온라인쇼핑', '음식점', '배달', '카페', '주유', '통신'];   // 바로 보이는 업종, 나머지는 [기타]
-function indChips(sel, open) {
-  // 자리 고정: 설정의 업종 순서 그대로, 위에서 MAIN_N개는 바로 보이고 나머지는 [기타]
-  const all = settings().industries; const main = all.slice(0, MAIN_N); const etc = all.slice(MAIN_N); const inEtc = etc.includes(sel);
-  const chip = (i) => `<button type="button" class="chip ${i === sel ? 'on' : ''}" data-ind="${h(i)}">${h(i)}</button>`;
-  return main.map(chip).join('') + `<button type="button" class="chip ${inEtc ? 'on' : ''}" data-ind="__more">${inEtc && !open ? '기타: ' + h(sel) : '기타'} ${open ? '▴' : '▾'}</button>`
-    + (open ? `<span style="flex-basis:100%;height:0"></span>` + etc.map(chip).join('') + `<button type="button" class="chip" data-ind="__new">＋ 추가</button><button type="button" class="chip" data-ind="__edit">✎ 편집</button>` : '');
-}
+/* 결제 방법: [일반][네이버페이] + [기타](최근 쓴 순) */
+function methodChips(sel, open) { const all = methods(); return moreChips('mth', { main: all.filter(m => MAIN_METHODS.includes(m)), etc: byRecent(all.filter(m => !MAIN_METHODS.includes(m)), recentRank('method')), sel, open, tail: editTail('mth', '결제 방법') }); }
+/* 업종: 자리 고정 — 설정의 업종 순서대로 위 MAIN_N개는 바로, 나머지는 [기타] */
+function indChips(sel, open) { const all = settings().industries; return moreChips('ind', { main: all.slice(0, MAIN_N), etc: all.slice(MAIN_N), sel, open, tail: editTail('ind', '업종') }); }
 function guessIndustry(root) {
   const v = (n) => $(`[name=${n}]`, root)?.value ?? '';
   const m = get(v('merchantId')); if (m?.industry) return m.industry;
@@ -467,7 +473,7 @@ function catChips(sel, open) {
     out += `<button type="button" class="chip catchip ${c.id === sel ? 'on' : ''}" data-cat="${c.id}">${h(c.name)}</button>`;
   });
   out += `<button type="button" class="chip catchip" data-cat="__new" title="분류 추가">＋</button>`;
-  if (open) out += `<span style="flex-basis:100%;height:0"></span>` + tech.map(c => `<button type="button" class="chip catchip ${c.id === sel ? 'on' : ''}" data-cat="${c.id}">${h(techSubName(c))}</button>`).join('');
+  if (open) out += BREAK + tech.map(c => `<button type="button" class="chip catchip ${c.id === sel ? 'on' : ''}" data-cat="${c.id}">${h(techSubName(c))}</button>`).join('');
   return out;
 }
 function topicChips(sel) { return topics().map(t => `<button type="button" class="chip ${t === sel ? 'on' : ''}" data-topic="${h(t)}">${h(t)}</button>`).join('') + `<button type="button" class="chip" data-topic="__new" title="주제 추가">＋</button><button type="button" class="chip" data-topic="__edit" title="주제 편집">✎</button>`; }
@@ -476,7 +482,7 @@ function expenseFormHTML(e) {
   const isCard = get(e.payId)?.type === 'card';
   return `
   <div class="row"><div class="f grow"><span>분류</span><div class="chips" data-catchips>${catChips(e.categoryId)}</div><input type="hidden" name="categoryId" value="${h(e.categoryId || '')}"></div></div>
-  <div class="row" style="margin-top:10px">
+  <div class="row" style="margin-top:10px;align-items:flex-start">
     <label class="f" style="max-width:170px"><span>날짜</span><input type="date" name="date" value="${e.date || today()}" required></label>
     <div class="f grow"><span>결제수단</span><div class="chips" data-paychips>${payChips(e.payId)}</div><input type="hidden" name="payId" value="${h(e.payId || '')}"></div>
   </div>
@@ -580,75 +586,73 @@ async function ensureMerchant(e) {
 function fillItemList(root) {
   const dl = $('[data-itemlist]', root); if (!dl) return;
   const cid = $('[name=categoryId]', root).value, mid = $('[name=merchantId]', root)?.value || '';
-  const xs = [...S.items.values()].filter(i => i.type === 'expense' && !i.deleted && i.item && i.categoryId === cid).sort((a, b) => ((b.merchantId === mid) - (a.merchantId === mid)) || ((b.createdAt || 0) - (a.createdAt || 0)));
+  const xs = list('expense').filter(i => i.item && i.categoryId === cid).sort((a, b) => ((b.merchantId === mid) - (a.merchantId === mid)) || ((b.createdAt || 0) - (a.createdAt || 0)));
   const seen = new Set(); const out = []; xs.forEach(e => { if (!seen.has(e.item)) { seen.add(e.item); out.push(e.item); } });
   dl.innerHTML = out.slice(0, 40).map(t => `<option value="${h(t)}">`).join('');
 }
+/* 단추 묶음 연결: 묶음 상자에 한 번만 연결해서, 다시 그려도 단추를 새로 연결할 필요가 없음
+   [기타 ▾]·[테크 ▾]는 펼치기/접기, 나머지 단추는 pick(값, 묶음)으로 */
+function chipPicker(root, boxSel, attr, field, draw, pick) {
+  const box = $(boxSel, root), f = $(`[name=${field}]`, root);
+  const g = { open: false, f, draw: (v = f.value) => { box.innerHTML = draw(v, g.open); } };
+  g.set = (v) => { g.open = false; f.value = v; g.draw(v); };
+  box.addEventListener('click', async (ev) => {
+    const b = ev.target.closest(`[data-${attr}]`); if (!b || !box.contains(b)) return;
+    const k = b.dataset[attr];
+    if (k === '__more' || k === '__tech') { g.open = !g.open; return g.draw(); }
+    await pick(k, g);
+  });
+  return g;
+}
 function bindExpenseForm(root) {
   $('[data-instfree]', root).onclick = (ev) => { ev.preventDefault(); ev.currentTarget.classList.toggle('on'); formExtras(root); techPreview(root); };
-  const fCat = $('[name=categoryId]', root), fPay = $('[name=payId]', root), fMer = $('[name=merchantId]', root), fTopic = $('[name=topic]', root);
+  const fCat = $('[name=categoryId]', root), fPay = $('[name=payId]', root), fMer = $('[name=merchantId]', root);
   fMer.dataset.prev = fMer.value;
-  let tOpen = false;
-  const bindCats = () => $$('[data-cat]', root).forEach(b => b.onclick = async () => {
-    let id = b.dataset.cat;
-    if (id === '__tech') { tOpen = !tOpen; $('[data-catchips]', root).innerHTML = catChips(fCat.value, tOpen); bindCats(); return; }
+  const changed = (f) => f.dispatchEvent(new Event('change'));
+  /* 분류 — 테크는 [테크 ▾]로 묶여 있음 */
+  const cat = chipPicker(root, '[data-catchips]', 'cat', 'categoryId', catChips, async (id) => {
     if (id === '__new') { const c = await newCategory(); if (!c) return; id = c.id; }
-    tOpen = false; fCat.value = id; $('[data-catchips]', root).innerHTML = catChips(id, false); bindCats(); root._applyCatPay && root._applyCatPay();
-    applyCatLayout(root); root._autoInd && root._autoInd(); fillItemList(root); fillTechRate(root); fCat.dispatchEvent(new Event('change'));
+    cat.set(id); root._applyCatPay(); applyCatLayout(root); root._autoInd(); fillItemList(root); fillTechRate(root); changed(fCat);
   });
-  bindCats();
-  const bindTopics = () => $$('[data-topic]', root).forEach(b => b.onclick = async () => {
-    let t = b.dataset.topic;
-    if (t === '__edit') { const rn = await editListDialog('topic'); if (rn && rn[fTopic.value]) fTopic.value = rn[fTopic.value]; if (rn && !topics().includes(fTopic.value)) fTopic.value = ''; $('[data-topicchips]', root).innerHTML = topicChips(fTopic.value); bindTopics(); return; }
+  /* 주제 (내 생활) — 같은 걸 다시 누르면 해제 */
+  chipPicker(root, '[data-topicchips]', 'topic', 'topic', topicChips, async (t, g) => {
+    if (t === '__edit') { const rn = await editListDialog('topic'); if (rn && rn[g.f.value]) g.f.value = rn[g.f.value]; if (rn && !topics().includes(g.f.value)) g.f.value = ''; return g.draw(); }
     if (t === '__new') { const n = await askText('새 주제 이름', '예: 반려동물'); if (!n) return; t = n; const st = settings(); st.topics = [...topics()]; if (!st.topics.includes(t)) st.topics.splice(Math.max(0, st.topics.length - 1), 0, t); await save(st); }
-    else if (fTopic.value === t) t = '';
-    fTopic.value = t; $('[data-topicchips]', root).innerHTML = topicChips(t); bindTopics(); root._autoInd && root._autoInd();
+    else if (g.f.value === t) t = '';
+    g.set(t); root._autoInd();
   });
-  bindTopics();
-  const fMth = $('[name=method]', root);
-  let mOpen = false;
-  const bindMethods = () => $$('[data-mth]', root).forEach(b => b.onclick = async () => {
-    let m = b.dataset.mth;
-    if (m === '__more') { mOpen = !mOpen; $('[data-methodchips]', root).innerHTML = methodChips(fMth.value, mOpen); bindMethods(); return; }
-    if (m === '__edit') { const rn = await editListDialog('method'); if (rn && rn[fMth.value]) fMth.value = rn[fMth.value]; if (!methods().includes(fMth.value)) fMth.value = '일반'; $('[data-methodchips]', root).innerHTML = methodChips(fMth.value, mOpen); bindMethods(); return; }
+  /* 결제 방법 */
+  const mth = chipPicker(root, '[data-methodchips]', 'mth', 'method', methodChips, async (m, g) => {
+    if (m === '__edit') { const rn = await editListDialog('method'); if (rn && rn[g.f.value]) g.f.value = rn[g.f.value]; if (!methods().includes(g.f.value)) g.f.value = '일반'; return g.draw(); }
     if (m === '__new') { const n = await askText('새 결제 방법 이름', '예: 삼성페이, 애플페이'); if (!n) return; m = n; const st = settings(); st.methods = [...methods()]; if (!st.methods.includes(m)) st.methods.push(m); await save(st); }
-    mOpen = false; fMth.value = m; $('[data-methodchips]', root).innerHTML = methodChips(m, false); bindMethods(); fMth.dispatchEvent(new Event('change'));
+    g.set(m); changed(g.f);
   });
-  bindMethods();
-  const fInd = $('[name=industry]', root); let iOpen = false;
-  root.dataset.indManual = root.dataset.editId ? '1' : '';   // 수정할 땐 저장된 업종 유지, 새로 입력할 땐 구매처·주제·분류로 자동 추천
-  const setInd = (i, manual) => { fInd.value = i; if (manual) root.dataset.indManual = '1'; $('[data-indchips]', root).innerHTML = indChips(i, iOpen); bindInds(); fInd.dispatchEvent(new Event('change')); };
-  const bindInds = () => $$('[data-ind]', root).forEach(b => b.onclick = async () => {
-    let i = b.dataset.ind;
-    if (i === '__more') { iOpen = !iOpen; $('[data-indchips]', root).innerHTML = indChips(fInd.value, iOpen); bindInds(); return; }
-    if (i === '__edit') { const rn = await editListDialog('industry'); if (rn && rn[fInd.value]) fInd.value = rn[fInd.value]; if (!settings().industries.includes(fInd.value)) fInd.value = '일반'; $('[data-indchips]', root).innerHTML = indChips(fInd.value, iOpen); bindInds(); return; }
+  /* 업종 — 새로 입력할 땐 구매처·주제·분류로 자동 추천, 직접 고르거나 수정 중이면 그대로 */
+  root.dataset.indManual = root.dataset.editId ? '1' : '';
+  const ind = chipPicker(root, '[data-indchips]', 'ind', 'industry', indChips, async (i, g) => {
+    if (i === '__edit') { const rn = await editListDialog('industry'); if (rn && rn[g.f.value]) g.f.value = rn[g.f.value]; if (!settings().industries.includes(g.f.value)) g.f.value = '일반'; return g.draw(); }
     if (i === '__new') { const n = await askText('새 업종 이름', '예: 약국, 영화관'); if (!n) return; i = n; const st = settings(); if (!st.industries.includes(i)) { st.industries.push(i); await save(st); } }
-    iOpen = false; setInd(i, true);
+    root.dataset.indManual = '1'; g.set(i); changed(g.f);
   });
-  bindInds();
-  root._autoInd = () => { if (!root.dataset.indManual) { iOpen = false; setInd(guessIndustry(root), false); } };
-  if (!fCat.value || !get(fCat.value)) { const first = cats()[0]; if (first) { fCat.value = first.id; $$('[data-cat]', root).forEach(x => x.classList.toggle('on', x.dataset.cat === first.id)); } }
+  root._autoInd = () => { if (!root.dataset.indManual) { ind.set(guessIndustry(root)); changed(ind.f); } };
+  if (!fCat.value || !get(fCat.value)) { const first = cats()[0]; if (first) cat.set(first.id); }
   applyCatLayout(root); root._autoInd(); fillItemList(root); fillTechRate(root);
-  let pOpen = false;
-  const bindPays = () => $$('[data-pay]', root).forEach(b => b.onclick = async () => {
-    let id = b.dataset.pay;
-    if (id === '__more') { pOpen = !pOpen; $('[data-paychips]', root).innerHTML = payChips(fPay.value, pOpen); bindPays(); return; }
+  /* 결제수단 — 직접 고른 결제수단은 다음 입력 때 기본값 */
+  const pay = chipPicker(root, '[data-paychips]', 'pay', 'payId', payChips, async (id) => {
     if (id === '__newpay') { const p = await newPayDialog(); if (!p) return; id = p.id; }
-    pOpen = false; fPay.value = id; delete root.dataset.catPay; if (!root.dataset.editId) localStorage.setItem('gg_ownpay', id); $('[data-paychips]', root).innerHTML = payChips(id, false); bindPays(); fPay.dispatchEvent(new Event('change'));
+    delete root.dataset.catPay; if (!root.dataset.editId) localStorage.setItem('gg_ownpay', id);
+    pay.set(id); changed(fPay);
   });
-  bindPays();
-  if (!fPay.value) { const first = $('[data-pay]:not([data-pay="__more"])', root); if (first) { fPay.value = first.dataset.pay; $('[data-paychips]', root).innerHTML = payChips(fPay.value, false); bindPays(); } }
-  fPay.addEventListener('change', async () => {
-    $('[data-method]', root).style.display = get(fPay.value)?.type === 'card' ? '' : 'none';
-    { const dm = get(fPay.value)?.defaultMethod || '일반'; const fm = $('[name=method]', root); if (fm.value !== dm) { fm.value = dm; mOpen = false; $('[data-methodchips]', root).innerHTML = methodChips(dm, false); bindMethods(); } }   // 카드마다 기본 결제 방법
-    $('[data-indrow]', root).style.display = get(fPay.value)?.type === 'card' ? '' : 'none';
+  if (!fPay.value) { const first = $('[data-pay]:not([data-pay="__more"])', root); if (first) pay.set(first.dataset.pay); }
+  fPay.addEventListener('change', () => {
+    const isCard = get(fPay.value)?.type === 'card';
+    $('[data-method]', root).style.display = isCard ? '' : 'none';
+    $('[data-indrow]', root).style.display = isCard ? '' : 'none';
+    const dm = get(fPay.value)?.defaultMethod || '일반'; if (mth.f.value !== dm) mth.set(dm);   // 카드마다 기본 결제 방법
     fillTechRate(root); formExtras(root); techPreview(root);
   });
   /* 분류별 기본 결제수단 (예: 김윤정 청구 → 롯데 올마이쇼핑 · 일반). 다른 분류로 바꾸면 원래 결제수단으로 돌아감 */
-  const setPay = (pid, method) => {
-    fPay.value = pid; pOpen = false; $('[data-paychips]', root).innerHTML = payChips(pid, false); bindPays(); fPay.dispatchEvent(new Event('change'));
-    if (method) { const fm = $('[name=method]', root); fm.value = method; mOpen = false; $('[data-methodchips]', root).innerHTML = methodChips(method, false); bindMethods(); fm.dispatchEvent(new Event('change')); }
-  };
+  const setPay = (pid, method) => { pay.set(pid); changed(fPay); if (method) { mth.set(method); changed(mth.f); } };
   root._applyCatPay = () => {
     if (root.dataset.editId) return;
     const c = get(fCat.value); const dp = c?.defaultPayId && (get(c.defaultPayId) || FIXED_PAY.find(p => p.id === c.defaultPayId)) ? c.defaultPayId : '';
@@ -1060,7 +1064,6 @@ function editListDialog(kind, { addFocus = false } = {}) {
    수입(월급 등): 휴일이면 전 영업일(무조건 그 달 안) / 지출: 기본은 날짜 그대로(카드 자동결제는 휴일에도 승인), 선택 가능 */
 const recurs = (kind) => list('recur').filter(r => !kind || (r.kind || 'income') === kind).sort((a, b) => ((a.kind || 'income') > (b.kind || 'income') ? 1 : -1) || (a.order ?? 0) - (b.order ?? 0) || a.name.localeCompare(b.name, 'ko'));
 const rKind = (r) => r.kind || 'income';
-function prevBizDay(d) { const dt = new Date(d + 'T00:00:00'); for (let i = 0; i < 30; i++) { dt.setDate(dt.getDate() - 1); const s = dstr(dt); if (isBizDay(s)) return s; } return d; }
 const recurNominal = (r, m) => { const [y, mo] = m.split('-').map(Number); const last = new Date(y, mo, 0).getDate(); return `${m}-${String(r.day === 'last' ? last : Math.min(num(r.day) || last, last)).padStart(2, '0')}`; };
 function recurDate(r, m) {
   const ds = recurNominal(r, m); const rule = r.holiday || (rKind(r) === 'income' ? 'prev' : 'none');
@@ -2414,10 +2417,5 @@ function reconcileDialog() {
   scan(document.documentElement);
 })();
 
-/* ===== 모양 파일(style.css)이 늦게 반영돼도 화면이 맞도록: 새 버전으로 다시 불러오고, 핵심 모양은 여기서도 넣음 ===== */
-(() => {
-  try { const l = document.querySelector('link[rel=stylesheet][href^="style.css"]'); if (l && !l.href.includes('v=' + APP_VERSION)) l.href = 'style.css?v=' + encodeURIComponent(APP_VERSION); } catch (e) {}
-  const st = document.createElement('style'); st.id = 'core-css';
-  st.textContent = "input,select{font-size:15px;line-height:1.4;height:40px}\ntextarea{font-size:15px}\ninput[type=date],input[type=month]{-webkit-appearance:none;appearance:none;font-family:inherit;font-size:15px;font-weight:400;min-width:0;display:block;width:100%;text-align:left;background:#fff}\ninput[type=date]::-webkit-date-and-time-value,input[type=month]::-webkit-date-and-time-value{text-align:left;font-size:15px;line-height:1.4;margin:0}\ninput[type=date]::-webkit-datetime-edit,input[type=month]::-webkit-datetime-edit{font-size:15px;padding:0}\ninput[type=checkbox]{height:auto}\n.btn.sm + input, td input{height:34px}\n\ndiv.f{display:flex;flex-direction:column;gap:4px;min-width:120px}\nlabel.f > span:first-child, div.f > span:first-child{font-size:14px;font-weight:600;color:#475467}\nlabel.f > span:first-child .small, div.f > span:first-child .small{font-weight:400}\n\n.dwrap{position:relative;display:block;width:100%;min-width:130px}\n.dwrap .dtext{display:flex;align-items:center;gap:4px;height:40px;box-sizing:border-box;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:15px;line-height:1.4;color:var(--text);white-space:nowrap;overflow:hidden}\n.dwrap .dico{margin-left:auto;font-size:14px;opacity:.6}\n.dwrap input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;margin:0;padding:0;border:0}\n.dwrap:focus-within .dtext{outline:2px solid var(--accent-soft);border-color:var(--accent)}\n.dwrap.intd .dtext{height:34px}";
-  document.head.appendChild(st);
-})();
+/* ===== 업데이트 때 모양 파일(style.css)도 새 버전으로 다시 불러옴 (예전 모양이 남지 않게) ===== */
+(() => { try { const l = document.querySelector('link[rel=stylesheet][href^="style.css"]'); if (l && !l.href.includes('v=' + encodeURIComponent(APP_VERSION))) l.href = 'style.css?v=' + encodeURIComponent(APP_VERSION); } catch (e) { } })();
