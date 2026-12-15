@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2026.12.15-30';
+const APP_VERSION = '2026.12.15-31';
 /* =========================================================
    정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
    ========================================================= */
@@ -2412,4 +2412,12 @@ function reconcileDialog() {
   const scan = (n) => { if (n.nodeType !== 1) return; if (n.matches('input[type=date],input[type=month]')) dress(n); n.querySelectorAll('input[type=date],input[type=month]').forEach(dress); };
   new MutationObserver(ms => ms.forEach(m => m.addedNodes.forEach(scan))).observe(document.documentElement, { childList: true, subtree: true });
   scan(document.documentElement);
+})();
+
+/* ===== 모양 파일(style.css)이 늦게 반영돼도 화면이 맞도록: 새 버전으로 다시 불러오고, 핵심 모양은 여기서도 넣음 ===== */
+(() => {
+  try { const l = document.querySelector('link[rel=stylesheet][href^="style.css"]'); if (l && !l.href.includes('v=' + APP_VERSION)) l.href = 'style.css?v=' + encodeURIComponent(APP_VERSION); } catch (e) {}
+  const st = document.createElement('style'); st.id = 'core-css';
+  st.textContent = "input,select{font-size:15px;line-height:1.4;height:40px}\ntextarea{font-size:15px}\ninput[type=date],input[type=month]{-webkit-appearance:none;appearance:none;font-family:inherit;font-size:15px;font-weight:400;min-width:0;display:block;width:100%;text-align:left;background:#fff}\ninput[type=date]::-webkit-date-and-time-value,input[type=month]::-webkit-date-and-time-value{text-align:left;font-size:15px;line-height:1.4;margin:0}\ninput[type=date]::-webkit-datetime-edit,input[type=month]::-webkit-datetime-edit{font-size:15px;padding:0}\ninput[type=checkbox]{height:auto}\n.btn.sm + input, td input{height:34px}\n\ndiv.f{display:flex;flex-direction:column;gap:4px;min-width:120px}\nlabel.f > span:first-child, div.f > span:first-child{font-size:14px;font-weight:600;color:#475467}\nlabel.f > span:first-child .small, div.f > span:first-child .small{font-weight:400}\n\n.dwrap{position:relative;display:block;width:100%;min-width:130px}\n.dwrap .dtext{display:flex;align-items:center;gap:4px;height:40px;box-sizing:border-box;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:15px;line-height:1.4;color:var(--text);white-space:nowrap;overflow:hidden}\n.dwrap .dico{margin-left:auto;font-size:14px;opacity:.6}\n.dwrap input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;margin:0;padding:0;border:0}\n.dwrap:focus-within .dtext{outline:2px solid var(--accent-soft);border-color:var(--accent)}\n.dwrap.intd .dtext{height:34px}";
+  document.head.appendChild(st);
 })();

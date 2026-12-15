@@ -126,3 +126,22 @@ input.amt.expr{background:#fffbea;border-color:#f5b400}
 button.chip{font:inherit;font-size:13px;line-height:1.4}
 .chip.catchip{padding:7px 14px;font-size:14px;font-weight:600}
 .chip.catchip.on{background:var(--accent);color:#fff;border-color:var(--accent)}
+/* 날짜·월 입력칸: 폰(특히 아이폰)에서 글씨 크기·높이가 다른 칸과 달라 보이지 않게 통일 */
+input,select{font-size:15px;line-height:1.4;height:40px}
+textarea{font-size:15px}
+input[type=date],input[type=month]{-webkit-appearance:none;appearance:none;font-family:inherit;font-size:15px;font-weight:400;min-width:0;display:block;width:100%;text-align:left;background:#fff}
+input[type=date]::-webkit-date-and-time-value,input[type=month]::-webkit-date-and-time-value{text-align:left;font-size:15px;line-height:1.4;margin:0}
+input[type=date]::-webkit-datetime-edit,input[type=month]::-webkit-datetime-edit{font-size:15px;padding:0}
+input[type=checkbox]{height:auto}
+.btn.sm + input, td input{height:34px}
+/* 입력 칸 제목(날짜·분류·결제수단·주제·구매처·세부사항·금액 등) 글씨 크기·색 통일 */
+div.f{display:flex;flex-direction:column;gap:4px;min-width:120px}
+label.f > span:first-child, div.f > span:first-child{font-size:14px;font-weight:600;color:#475467}
+label.f > span:first-child .small, div.f > span:first-child .small{font-weight:400}
+/* 날짜·월 칸: 글씨는 앱이 직접 표시(다른 칸과 같은 15px), 실제 날짜 칸은 투명하게 위에 덮어 누르면 선택창 */
+.dwrap{position:relative;display:block;width:100%;min-width:130px}
+.dwrap .dtext{display:flex;align-items:center;gap:4px;height:40px;box-sizing:border-box;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:15px;line-height:1.4;color:var(--text);white-space:nowrap;overflow:hidden}
+.dwrap .dico{margin-left:auto;font-size:14px;opacity:.6}
+.dwrap input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;margin:0;padding:0;border:0}
+.dwrap:focus-within .dtext{outline:2px solid var(--accent-soft);border-color:var(--accent)}
+.dwrap.intd .dtext{height:34px}
