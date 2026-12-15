@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2026.12.15-29';
+const APP_VERSION = '2026.12.15-30';
 /* =========================================================
    정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
    ========================================================= */
@@ -2386,4 +2386,30 @@ function reconcileDialog() {
   setTimeout(() => autoSync('start'), 800);
   document.addEventListener('visibilitychange', () => { if (document.visibilityState === 'visible') autoSync('visible'); });
   window.addEventListener('online', () => autoSync('online'));
+})();
+
+/* ===== 날짜·월 칸: 폰 브라우저가 날짜 글씨를 따로 작게 그리는 문제 → 앱 글씨로 직접 표시하고, 누르면 원래 날짜 선택창 ===== */
+(() => {
+  const WD = '일월화수목금토';
+  const VD = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value');
+  const label = (inp) => {
+    const v = VD.get.call(inp);
+    if (!v) return `<span class="muted">${inp.type === 'month' ? '전체 기간' : '날짜 선택'}</span>`;
+    if (inp.type === 'month') { const [y, m] = v.split('-'); return `${y}년 ${+m}월`; }
+    const d = new Date(v + 'T00:00:00'); return `${v.replace(/-/g, '.')} <span class="sub">(${WD[d.getDay()]})</span>`;
+  };
+  function dress(inp) {
+    if (inp._dressed) return; inp._dressed = 1;
+    const w = document.createElement('span'); w.className = 'dwrap' + (inp.closest('td') ? ' intd' : '');
+    const t = document.createElement('span'); t.className = 'dtext';
+    inp.parentNode.insertBefore(w, inp); w.append(t, inp);
+    const upd = () => { t.innerHTML = label(inp) + '<span class="dico">📅</span>'; };
+    Object.defineProperty(inp, 'value', { configurable: true, get() { return VD.get.call(this); }, set(x) { VD.set.call(this, x); upd(); } });
+    inp.addEventListener('input', upd); inp.addEventListener('change', upd);
+    inp.addEventListener('click', () => { try { inp.showPicker(); } catch (e) {} });
+    upd();
+  }
+  const scan = (n) => { if (n.nodeType !== 1) return; if (n.matches('input[type=date],input[type=month]')) dress(n); n.querySelectorAll('input[type=date],input[type=month]').forEach(dress); };
+  new MutationObserver(ms => ms.forEach(m => m.addedNodes.forEach(scan))).observe(document.documentElement, { childList: true, subtree: true });
+  scan(document.documentElement);
 })();
