@@ -105,8 +105,36 @@ tr.sel td{background:var(--accent-soft)}
 .dwrap{position:relative;display:block;width:100%;min-width:130px}
 .dwrap .dtext{display:flex;align-items:center;gap:4px;height:40px;padding:0 10px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:15px;line-height:1.4;color:var(--text);white-space:nowrap;overflow:hidden}
 .dwrap .dico{margin-left:auto;font-size:14px;opacity:.6}
-.dwrap input{position:absolute;inset:0;width:100%;height:100%;opacity:0;cursor:pointer;margin:0;padding:0;border:0}
-.dwrap:focus-within .dtext{outline:2px solid var(--accent-soft);border-color:var(--accent)}
+.dwrap .dtext{cursor:pointer}
+.dwrap input{position:absolute;inset:0;width:100%;height:100%;opacity:0;pointer-events:none;margin:0;padding:0;border:0}
+.dwrap .dtext:focus,.dwrap.open .dtext{outline:2px solid var(--accent-soft);border-color:var(--accent)}
+/* 앱 달력: 날짜 숫자를 눌러 선택 */
+.calpop{position:fixed;z-index:80;width:288px;background:#fff;border:1px solid var(--line);border-radius:12px;box-shadow:0 10px 30px rgba(16,24,40,.18);padding:10px}
+.cal-hd{display:flex;align-items:center;justify-content:space-between;margin-bottom:6px}
+.cal-hd b{font-size:15px}
+.cal-hd button{width:36px;height:32px;border:1px solid var(--line);border-radius:8px;background:#fff;font-size:18px;cursor:pointer}
+.calpop .cal-type{width:100%;height:34px;font-size:14px;margin-bottom:6px}
+.calpop .cal-type.bad{border-color:var(--bad);background:var(--bad-soft)}
+.cal-grid{display:grid;gap:2px}
+.cal-grid.days{grid-template-columns:repeat(7,1fr)}
+.cal-grid.months{grid-template-columns:repeat(4,1fr);gap:6px}
+.cal-grid .wd{text-align:center;font-size:12px;color:var(--sub);padding:2px 0}
+.cal-grid button{height:36px;border:1px solid transparent;border-radius:8px;background:none;font-size:15px;cursor:pointer;color:var(--text)}
+.cal-grid button:hover{background:var(--accent-soft)}
+.cal-grid .sun{color:var(--bad)}
+.cal-grid .sat{color:var(--accent)}
+.cal-grid button.today{border-color:var(--accent)}
+.cal-grid button.sel{background:var(--accent);color:#fff}
+.cal-ft{display:flex;gap:6px;margin-top:8px;flex-wrap:wrap}
+.cal-ft button{border:1px solid var(--line);border-radius:8px;background:#fff;padding:5px 10px;font-size:13px;cursor:pointer}
+/* 지출·수입 전환: 떨어진 두 단추, 색으로도 구별 (지출 빨강 · 수입 초록) */
+.modesw{display:inline-flex;gap:12px;flex-wrap:wrap}
+.modesw button{border:2px solid var(--line);border-radius:10px;background:#fff;padding:8px 18px;font-size:15px;font-weight:600;cursor:pointer;color:var(--sub)}
+.modesw button.ex.on{border-color:var(--bad);background:var(--bad-soft);color:var(--bad)}
+.modesw button.in.on{border-color:var(--good);background:var(--good-soft);color:var(--good)}
+.modesw button.bl.on{border-color:var(--warn);background:var(--warn-soft);color:var(--warn)}
+@media (max-width:520px){.modesw{gap:8px}.modesw button{padding:8px 14px}}
+.modesw button .small{font-weight:400}
 .dwrap.intd .dtext{height:34px}
 /* 폰: 숫자 칸을 누르면 키보드 바로 위에 뜨는 계산 단추 줄 */
 #opbar{position:fixed;left:0;right:0;top:0;z-index:60;display:none;gap:4px;padding:4px;background:#eef0f3;border-top:1px solid var(--line)}
@@ -145,3 +173,36 @@ tr.sel td{background:var(--accent-soft)}
   .rprint .rcap{font-size:8pt;color:#333;margin-top:1mm;max-width:100%}
   .pb{break-after:page}
 }
+
+/* 정기 항목 한 줄 (누르면 펼쳐짐) */
+.recbar{border:1px solid var(--line);border-radius:10px;margin:0 0 12px;background:#fafbfc}
+.recbar .rechd{display:flex;align-items:center;gap:12px;flex-wrap:wrap;width:100%;padding:9px 12px;border:0;background:none;font:inherit;text-align:left;cursor:pointer}
+.recbar div.rechd{cursor:default}
+.recbar .recsum{font-size:14px;color:var(--sub)}
+.recbar .recsum b{color:var(--text)}
+.recbar .recarrow{margin-left:auto;font-size:13px;color:var(--accent)}
+.recbar .recbody{padding:0 12px 10px;border-top:1px solid var(--line);background:#fff;border-radius:0 0 10px 10px}
+.recbar .rech3{font-size:14px;margin:10px 0 4px}
+.recbar tr.recdue td{background:var(--warn-soft)}
+.recbar .rectable td{vertical-align:middle}
+.recbar .recbtns{text-align:right;white-space:nowrap}
+.recbar .recbtns .btn{margin-left:4px}
+@media (max-width:520px){.recbar .recbtns{white-space:normal;width:1%}.recbar .recbtns .btn{display:block;margin:2px 0 2px auto;white-space:nowrap}}
+.recbar .rectable{width:100%}
+.recbar .rectable td{white-space:normal}
+.recbar .rectable td:first-child label{white-space:nowrap}
+
+/* 청구서 양식 (인쇄·이미지 공통): 글씨는 언제나 10pt. 긴 글은 칸 안에서 줄바꿈해서 표가 종이보다 넓어지지 않음 */
+.paper.doc{max-width:none;width:100%;padding:0;border:none;font-size:10pt;line-height:1.45;color:#111}
+.paper.doc h1{font-size:18pt;letter-spacing:8px;margin:0 0 6mm}
+.paper.doc .meta{font-size:10pt;gap:1mm 8mm;margin-bottom:4mm}
+.paper.doc table{width:100%;table-layout:fixed;border-collapse:collapse;font-size:10pt}
+.paper.doc th,.paper.doc td{font-size:10pt;padding:1.6mm 1.8mm;white-space:normal!important;word-break:keep-all;overflow-wrap:anywhere;vertical-align:top;border-bottom:1px solid #c8ccd2}
+.paper.doc th{background:#f2f4f7;font-weight:700;position:static}
+.paper.doc td.n,.paper.doc th.n{white-space:nowrap!important;text-align:right}
+.paper.doc tr{break-inside:avoid}
+.paper.doc thead{display:table-header-group}
+.paper.doc .tot{font-size:10pt;font-weight:700;margin-top:3mm}
+.paper.doc .acct{font-size:10pt;margin-top:5mm;break-inside:avoid}
+.paper.doc .small,.paper.doc p,.paper.doc div{font-size:10pt}
+@media print{ #print-area .paper.doc{padding:0;border:none} }
