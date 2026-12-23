@@ -1,5 +1,5 @@
 'use strict';
-const APP_VERSION = '2026.12.22-8';
+const APP_VERSION = '2026.12.23-5';
 /* =========================================================
    정산 가계부 — 오프라인 PWA (IndexedDB + Google Drive 동기화)
    ========================================================= */
@@ -23,7 +23,7 @@ const DEFAULT_HOL = [['2026-01-01', '신정'], ['2026-02-16', '설날 연휴'], 
   ['2027-01-01', '신정'], ['2027-02-06', '설날 연휴'], ['2027-02-07', '설날'], ['2027-02-08', '설날 연휴'], ['2027-02-09', '대체공휴일'], ['2027-03-01', '삼일절'], ['2027-05-05', '어린이날'], ['2027-05-13', '부처님오신날'], ['2027-06-06', '현충일'], ['2027-08-15', '광복절'], ['2027-08-16', '대체공휴일'], ['2027-09-14', '추석 연휴'], ['2027-09-15', '추석'], ['2027-09-16', '추석 연휴'], ['2027-10-03', '개천절'], ['2027-10-04', '대체공휴일'], ['2027-10-09', '한글날'], ['2027-10-11', '대체공휴일'], ['2027-12-25', '성탄절'], ['2027-12-27', '대체공휴일']].map(([date, name]) => ({ date, name }));
 const FIXED_HOL = ['01-01', '03-01', '05-05', '06-06', '08-15', '10-03', '10-09', '12-25'];
 let _holSet = null, _holKey = '';
-function holSet() { const hs = (typeof settings === 'function' && settings()?.holidays) || DEFAULT_HOL; const k = hs.length + '|' + (hs[hs.length - 1]?.date || ''); if (k !== _holKey) { _holSet = new Set(hs.map(x => x.date)); _holKey = k; } return _holSet; }
+function holSet() { const hs = settings()?.holidays; if (_holSet === null || _holKey !== S.items.ver) { _holSet = new Set((hs || DEFAULT_HOL).map(x => x.date)); _holKey = S.items.ver; } return _holSet; }
 const dstr = (dt) => `${dt.getFullYear()}-${String(dt.getMonth() + 1).padStart(2, '0')}-${String(dt.getDate()).padStart(2, '0')}`;
 const isBizDay = (d) => { const w = new Date(d + 'T00:00:00').getDay(); return w !== 0 && w !== 6 && !holSet().has(d) && !FIXED_HOL.includes(d.slice(5)); };
 const addDays = (d, n) => { const dt = new Date(d + 'T00:00:00'); dt.setDate(dt.getDate() + n); return dstr(dt); };
@@ -63,9 +63,26 @@ function openDB() {
 function tx(store, mode, fn) {
   return new Promise((res, rej) => { const t = idb.transaction(store, mode); const st = t.objectStore(store); const out = fn(st); t.oncomplete = () => res(out instanceof IDBRequest ? out.result : out); t.onerror = () => rej(t.error); });
 }
-async function loadAll() { const all = await tx('items', 'readonly', st => st.getAll()); S.items = new ItemMap(all.map(i => [i.id, i])); }
-async function save(item, keepTime) { if (!keepTime) item.updatedAt = Date.now(); if (!item.createdAt) item.createdAt = Date.now(); S.items.set(item.id, item); await tx('items', 'readwrite', st => st.put(item)); markDirty(); return item; }
-async function saveMany(items) { const now = Date.now(); await tx('items', 'readwrite', st => { items.forEach(i => { i.updatedAt = now; if (!i.createdAt) i.createdAt = now; S.items.set(i.id, i); st.put(i); }); }); markDirty(); }
+/* 설정은 기록 하나에 여러 항목(계좌·주제·업종·공휴일…)이 들어 있어서, 항목마다 고친 시각(_t)을 따로 적어 두고 동기화 때 항목별로 합침 */
+let _stSnap = {}; const ST_META = ['id', 'type', 'updatedAt', 'createdAt', '_t', '_t0'];
+const stSnap = (st) => { _stSnap = {}; Object.keys(st || {}).forEach(k => { if (!ST_META.includes(k)) _stSnap[k] = JSON.stringify(st[k]); }); };
+const stTime = (st, k) => st._t?.[k] ?? st._t0 ?? st.updatedAt ?? 0;
+function stampSettings(st, t) {   // 저장 직전, updatedAt을 바꾸기 전에 호출. t가 없으면(자동 변환) 원래 시각 + 1
+  if (!st._t) { st._t = {}; st._t0 = st.updatedAt || 0; }
+  new Set([...Object.keys(st), ...Object.keys(_stSnap)]).forEach(k => { if (!ST_META.includes(k) && JSON.stringify(st[k]) !== _stSnap[k]) st._t[k] = t || stTime(st, k) + 1; });
+  stSnap(st);
+}
+function mergeSettings(l, r) {   // l에 r을 합침. 바뀐 게 있으면 true
+  let ch = false; const t = {};
+  new Set([...Object.keys(l), ...Object.keys(r)]).forEach(k => {
+    if (ST_META.includes(k)) return; const a = stTime(l, k), b = stTime(r, k), ja = JSON.stringify(l[k]) || '', jb = JSON.stringify(r[k]) || '';
+    t[k] = Math.max(a, b); if (ja !== jb && (b > a || (b === a && jb > ja))) { if (r[k] === undefined) delete l[k]; else l[k] = r[k]; ch = true; }
+  });
+  l._t = t; l._t0 = 0; l.updatedAt = Math.max(l.updatedAt || 0, r.updatedAt || 0); stSnap(l); return ch;
+}
+async function loadAll() { const all = await tx('items', 'readonly', st => st.getAll()); S.items = new ItemMap(all.map(i => [i.id, i])); stSnap(settings()); }
+async function save(item, keepTime) { if (item.id === 'settings') stampSettings(item, Date.now()); if (!keepTime) item.updatedAt = Date.now(); if (!item.createdAt) item.createdAt = Date.now(); S.items.set(item.id, item); await tx('items', 'readwrite', st => st.put(item)); markDirty(); return item; }
+async function saveMany(items) { const now = Date.now(); await tx('items', 'readwrite', st => { items.forEach(i => { if (i.id === 'settings') stampSettings(i, now); i.updatedAt = now; if (!i.createdAt) i.createdAt = now; S.items.set(i.id, i); st.put(i); }); }); markDirty(); }
 async function remove(id) { const it = S.items.get(id); if (!it) return; it.deleted = true; await save(it); }
 async function putBlob(id, blob) { await tx('blobs', 'readwrite', st => st.put(blob, id)); }
 async function getBlob(id) { return tx('blobs', 'readonly', st => st.get(id)); }
@@ -94,10 +111,13 @@ async function seed() {
   const ms = [['G마켓', '온라인쇼핑'], ['쿠팡', '온라인쇼핑'], ['네이버쇼핑', '온라인쇼핑'], ['이마트', '마트/식료품'], ['홈플러스', '마트/식료품'], ['다이소', '생활용품'], ['스타벅스', '카페'], ['파리바게뜨', '빵집'], ['GS25', '편의점'], ['CU', '편의점'], ['배달의민족', '배달'], ['쿠팡이츠', '배달']]
     .map(([name, industry], i) => ({ id: 'mer_seed_' + i, type: 'merchant', name, industry }));
   const all = [st, ...cats, ...ms]; all.forEach(i => { i.updatedAt = 1; i.createdAt = 1; });
-  await tx('items', 'readwrite', s => all.forEach(i => { S.items.set(i.id, i); s.put(i); }));
+  await tx('items', 'readwrite', s => all.forEach(i => { S.items.set(i.id, i); s.put(i); })); stSnap(st);
   localStorage.removeItem('gg_dirty');
   await migrate();
 }
+/* 앱이 스스로 바꾸는 값(새 버전 변환)은 수정시각을 아주 조금만 올림: '지금'으로 찍으면, 새 기기의 빈 설정이
+   동기화 때 더 최신으로 취급돼 다른 기기에서 직접 넣은 계좌·이름·받는 분을 덮어써 버림 */
+async function saveMig(items) { items.forEach(i => { if (i.id === 'settings') stampSettings(i); i.updatedAt = (i.updatedAt || 0) + 1; if (!i.createdAt) i.createdAt = Date.now(); }); await tx('items', 'readwrite', st => items.forEach(i => { S.items.set(i.id, i); st.put(i); })); markDirty(); }
 /* 새 버전에서 추가된 기본 항목 (이미 있거나 사용자가 지운 적이 있으면 건드리지 않음) */
 async function migrate() {
   const add = [
@@ -112,23 +132,29 @@ async function migrate() {
     const ch = [];
     list('category').forEach(c => { const pl = plan[c.id]; if (pl) { c.order = pl[1]; if (pl[2] && c.name === pl[2]) c.name = pl[0]; } else c.order = 10 + (c.order || 0); ch.push(c); });
     st.catV2 = true; if (!st.topics) st.topics = [...DEFAULT_TOPICS]; ch.push(st);
-    await saveMany(ch);
+    await saveMig(ch);
   }
-  if (st && !st.topics) { st.topics = [...DEFAULT_TOPICS]; await save(st); }
-  { const kim = get('cat_kim'); const lotte = list('card').find(c => /올마이/.test(c.name + c.issuer)); if (kim && !kim.defaultPayId && !kim.kimPaySet && lotte) { kim.defaultPayId = lotte.id; kim.defaultMethod = '일반'; kim.kimPaySet = true; await save(kim); } }
+  if (st && !st.topics) { st.topics = [...DEFAULT_TOPICS]; await saveMig([st]); }
+  { const kim = get('cat_kim'); const lotte = list('card').find(c => /올마이/.test(c.name + c.issuer)); if (kim && !kim.defaultPayId && !kim.kimPaySet && lotte) { kim.defaultPayId = lotte.id; kim.defaultMethod = '일반'; kim.kimPaySet = true; await saveMig([kim]); } }
   if (st && !st.dmV2) {   // 카드 전체: 기본 결제 방법은 '선택 안 함'(일반). 네이버페이 등은 해당될 때만 직접 고름
     const ch = [st]; list('card').forEach(c => { if (c.defaultMethod && c.defaultMethod !== '일반') { c.defaultMethod = ''; ch.push(c); } });
     const kim = get('cat_kim'), lotte = list('card').find(c => /올마이/.test((c.issuer || '') + (c.name || '')));
     if (kim && lotte) { kim.defaultPayId = lotte.id; kim.defaultMethod = '일반'; kim.kimPaySet = true; ch.push(kim); }
-    st.dmV1 = true; st.dmV2 = true; await saveMany(ch);
+    st.dmV1 = true; st.dmV2 = true; await saveMig(ch);
+  }
+  if (st && !st.clsV2) {   // 교회 청구 범주: 예산 과목(관) 기준 목록으로. 예전 기본 범주로 입력한 건은 새 이름으로
+    const OLD = ['사무용품', '비품', '방송용품', '소모품'], map = { '사무용품': '사무행정', '방송용품': '방송·미디어' };
+    const ch = [st]; if (!st.clsList || st.clsList.join('|') === OLD.join('|')) delete st.clsList;
+    list('expense').forEach(e => { if (e.cls && map[e.cls] && !(st.clsList || []).includes(e.cls)) { e.cls = map[e.cls]; ch.push(e); } });
+    st.clsV2 = true; await saveMig(ch);
   }
   if (st && !st.dmV3) {   // 와우리는 항상 네이버페이가 기본 (해당 안 될 땐 그 건만 눌러서 해제)
     const ch = [st]; list('card').forEach(c => { if (/와우리/.test(c.name || '') && c.defaultMethod !== '네이버페이') { c.defaultMethod = '네이버페이'; ch.push(c); } });
-    st.dmV3 = true; await saveMany(ch);
+    st.dmV3 = true; await saveMig(ch);
   }
-  if (st && !st.dmV1) { const ch = [st]; list('card').forEach(c => { if (!c.defaultMethod && /와우리/.test(c.name)) { c.defaultMethod = '네이버페이'; ch.push(c); } }); st.dmV1 = true; await saveMany(ch); }
-  if (st && !st.indV2) { const main = ['일반', '마트/식료품', '편의점', '온라인쇼핑', '음식점', '배달', '카페', '주유', '통신']; st.industries = [...main.filter(i => st.industries.includes(i)), ...st.industries.filter(i => !main.includes(i))]; st.indV2 = true; await save(st); }
-  if (st && !st.mV2) { if (st.methods && !st.methods.includes('토스페이')) st.methods.splice(Math.min(3, st.methods.length), 0, '토스페이'); st.mV2 = true; await save(st); }
+  if (st && !st.dmV1) { const ch = [st]; list('card').forEach(c => { if (!c.defaultMethod && /와우리/.test(c.name)) { c.defaultMethod = '네이버페이'; ch.push(c); } }); st.dmV1 = true; await saveMig(ch); }
+  if (st && !st.indV2) { const main = ['일반', '마트/식료품', '편의점', '온라인쇼핑', '음식점', '배달', '카페', '주유', '통신']; st.industries = [...main.filter(i => st.industries.includes(i)), ...st.industries.filter(i => !main.includes(i))]; st.indV2 = true; await saveMig([st]); }
+  if (st && !st.mV2) { if (st.methods && !st.methods.includes('토스페이')) st.methods.splice(Math.min(3, st.methods.length), 0, '토스페이'); st.mV2 = true; await saveMig([st]); }
   if (st && !st.holidays) { st.holidays = DEFAULT_HOL.map(x => ({ ...x })); await tx('items', 'readwrite', s => s.put(st)); }   // 수정시각은 그대로
   // 입금 기록·이벤트 지급 기록을 따로 떨어진 기록으로 (두 기기에서 동시에 기록해도 둘 다 남도록)
   const out = [];
@@ -137,7 +163,7 @@ async function migrate() {
     if (!b.snap) { b.snap = {}; b.expenseIds.forEach(id => { const e = get(id); if (e) b.snap[id] = e.amount; }); if (!out.includes(b)) out.push(b); }
   });
   list('event').forEach(ev => { if ((ev.received || []).length) { ev.received.forEach(r => { if (!S.items.has(r.id)) out.push({ id: r.id, type: 'evrecv', eventId: ev.id, date: r.date, amount: num(r.amount) }); }); ev.received = []; out.push(ev); } });
-  if (out.length) await saveMany(out);
+  if (out.length) await saveMig(out);
 }
 
 /* ---------- 조회 도우미 ---------- */
@@ -261,7 +287,7 @@ function cardMonthCalc(card, month) {
 }
 let _benefitCache = null;
 function benefitOf(e) {
-  if (!_benefitCache) _benefitCache = new Map();
+  if (!_benefitCache || _benefitCache.ver !== S.items.ver) { _benefitCache = new Map(); _benefitCache.ver = S.items.ver; }   // 기록이 바뀌면 새로 계산
   const card = get(e.payId); if (!card || card.type !== 'card') return 0;
   const key = card.id + '|' + ym(e.date);
   if (!_benefitCache.has(key)) _benefitCache.set(key, cardMonthCalc(card, ym(e.date)).per);
@@ -366,6 +392,7 @@ function draftRestore(form, d) {
     if (d.instFree != null) $('[data-instfree]', form)?.classList.toggle('on', d.instFree);
   }
   ['date', 'inst', 'refOf', 'soldDate', 'settleDate', ...DRAFT_TEXT].forEach(n => set(n, d.f[n]));
+  if (d.f.cls && $('[name=cls]', form)) { $('[name=cls]', form).value = d.f.cls; const b = $('[data-clschips]', form); if (b) b.innerHTML = clsChips(d.f.cls); }
   if (pk && d.f.merchantId && !d.f.merchantText) set('merchantId', d.f.merchantId);
   if (!d.indManual && form._autoInd) form._autoInd();
 }
@@ -472,6 +499,10 @@ const DEFAULT_TOPICS = ['식비·장보기', '외식·배달', '카페·간식',
 /* 구매처를 안 넣었을 때 카드 혜택 계산에 쓸 업종 */
 const TOPIC_IND = { '식비·장보기': '마트/식료품', '외식·배달': '음식점', '카페·간식': '카페', '통신·구독': '통신', '교통': '교통', '차량·주유': '주유', '생활용품': '생활용품', '건강·의료': '의료/약국' };
 const topics = () => settings()?.topics || DEFAULT_TOPICS;
+/* 교회 청구 범주: 무엇을 샀는지 종류 (사무용품·비품·방송용품·소모품 …). 설정·입력 화면에서 고칠 수 있음 */
+const DEFAULT_CLS = ['예배', '방송·미디어', '교육', '선교', '봉사·구제', '친교·행사', '목회활동', '관리운영', '사무행정', '기타'];   // 교회 예산 과목(관) 기준 — 조사 문서 참고
+const clsList = () => settings()?.clsList || DEFAULT_CLS;
+const usesCls = (catId) => catId === 'cat_church' || !!get(catId)?.useCls;   // 범주를 쓰는 청구 대상
 /* 결제수단 단추: [계좌이체] + 자주 쓰는 카드(입력 건수 순) PAY_MAIN장 + [그 외](나머지 카드·현금·기타 결제수단, 가나다순) */
 const PAY_MAIN = 5;
 /* 단추 묶음 공통 모양: 자주 쓰는 단추 + [기타 ▾] (누르면 나머지가 펼쳐짐) */
@@ -522,6 +553,7 @@ function catChips(sel, open, group) {
   if (open) out += BREAK + tech.map(c => `<button type="button" class="chip catchip ${c.id === sel ? 'on' : ''}" data-cat="${c.id}">${h(techSubName(c))}</button>`).join('');
   return out;
 }
+function clsChips(sel) { return clsList().map(t => `<button type="button" class="chip ${t === sel ? 'on' : ''}" data-cls="${h(t)}">${h(t)}</button>`).join('') + `<button type="button" class="chip" data-cls="__new" title="범주 추가">＋</button><button type="button" class="chip" data-cls="__edit" title="범주 편집">✎</button>`; }
 function topicChips(sel) { return topics().map(t => `<button type="button" class="chip ${t === sel ? 'on' : ''}" data-topic="${h(t)}">${h(t)}</button>`).join('') + `<button type="button" class="chip" data-topic="__new" title="주제 추가">＋</button><button type="button" class="chip" data-topic="__edit" title="주제 편집">✎</button>`; }
 function expenseFormHTML(e, { group, bill = false } = {}) {
   const kind = get(e.categoryId)?.kind; const tech = TECH_KINDS.includes(kind); const kr = kind === 'kream'; const life = kind === 'life';
@@ -532,13 +564,14 @@ function expenseFormHTML(e, { group, bill = false } = {}) {
   const payF = `<div class="f grow"><span>결제수단</span><div class="chips" data-paychips>${payChips(e.payId)}</div><input type="hidden" name="payId" value="${h(e.payId || '')}"></div>`;
   const methodRow = `<div class="row" data-method style="margin-top:10px;${isCard ? '' : 'display:none'}"><div class="f grow"><span>결제 방법</span><div class="chips" data-methodchips>${methodChips(e.method || '일반')}</div><input type="hidden" name="method" value="${h(e.method || '일반')}"></div></div>`;
   const indRow = `<div class="row" data-indrow style="margin-top:10px;${isCard ? '' : 'display:none'}"><div class="f grow"><span>업종 <span class="muted small">(카드 혜택·실적 계산용)</span></span><div class="chips" data-indchips>${indChips(industryOf(e) === '기타' && !e.industry ? '일반' : industryOf(e))}</div><input type="hidden" name="industry" value="${h(e.industry || (industryOf(e) === '기타' ? '일반' : industryOf(e)))}"></div></div>`;
+  const clsRow = `<div class="row" data-clsrow style="margin-top:10px;${usesCls(e.categoryId) ? '' : 'display:none'}"><div class="f grow"><span>범주 <span class="muted small">(교회 청구서에 나와요 · 다시 누르면 해제)</span></span><div class="chips" data-clschips>${clsChips(e.cls)}</div><input type="hidden" name="cls" value="${h(e.cls || '')}"></div></div>`;
   const topicRow = `<div class="row" data-topicrow style="margin-top:10px;${life ? '' : 'display:none'}"><div class="f grow"><span>주제 <span class="muted small">(통계에 쓰여요)</span></span><div class="chips" data-topicchips>${topicChips(e.topic)}</div><input type="hidden" name="topic" value="${h(e.topic || '')}"></div></div>`;
   const merF = `<label class="f grow" data-merrow style="${kr ? 'display:none;' : ''}"><span data-merlbl>${bill ? '이용내역' : '구매처'}</span><input name="merchantText" value="${h(kr ? 'KREAM' : (get(e.merchantId)?.name || e.merchantName || ''))}" placeholder="${bill ? '예: 쿠팡, 다이소' : '직접 입력 (예: 이마트)'}" list="dl-mer-${e.id || 'new'}" autocomplete="off"><datalist id="dl-mer-${e.id || 'new'}" data-merlist></datalist><input type="hidden" name="merchantId" value="${h(kr ? (e.merchantId || 'mer_kream') : (e.merchantId || ''))}"></label>`;
   const itemF = `<label class="f grow"><span data-itemlbl>세부사항</span><input name="item" value="${h(e.item || '')}" placeholder="${life ? '예: 점심 김치찌개' : ''}" list="dl-item-${e.id || 'new'}" autocomplete="off"><datalist id="dl-item-${e.id || 'new'}" data-itemlist></datalist></label>`;
   const amtF = `<label class="f" style="max-width:190px"><span data-amtlbl data-w="${amtWord}">${amtWord} <span class="muted small">${OVERSEAS.includes(industryOf(e)) ? '(결제 때 원화)' : '(취소는 -)'}</span></span><input class="amt" name="amount" inputmode="numeric" value="${(() => { const a = e.acqAmount ? (e.estAmount ?? e.amount) : e.amount; return a ? (a < 0 ? '-' : '') + fmtInt(Math.abs(a)) : ''; })()}" required></label>`;
   const head = bill
-    ? catRow + `<div class="row" style="margin-top:10px">${payF}</div>` + methodRow + `<div class="row" style="margin-top:10px">${dateF}${merF}${itemF}${amtF}</div>` + indRow + topicRow
-    : catRow + `<div class="row" style="margin-top:10px;align-items:flex-start">${dateF}${payF}</div>` + methodRow + indRow + topicRow + `<div class="row" style="margin-top:10px">${merF}${itemF}${amtF}</div>`;
+    ? catRow + `<div class="row" style="margin-top:10px">${payF}</div>` + methodRow + clsRow + `<div class="row" style="margin-top:10px">${dateF}${merF}${itemF}${amtF}</div>` + indRow + topicRow
+    : catRow + `<div class="row" style="margin-top:10px;align-items:flex-start">${dateF}${payF}</div>` + methodRow + indRow + topicRow + clsRow + `<div class="row" style="margin-top:10px">${merF}${itemF}${amtF}</div>`;
   return head + `
   <div class="row" data-inst style="margin-top:10px;${isCard ? '' : 'display:none'}">
     <label class="f" style="max-width:150px"><span>할부</span><select name="inst">${[1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 18, 24].map(n => `<option value="${n}" ${n === (num(e.inst) || 1) ? 'selected' : ''}>${n === 1 ? '일시불' : n + '개월'}</option>`).join('')}</select></label>
@@ -598,6 +631,7 @@ function applyCatLayout(root) {
   $('[data-sold]', root).style.display = kr ? '' : 'none'; $('[data-sdate]', root).style.display = kr ? '' : 'none';
   $('[data-l1]', root).textContent = kr ? '정산 (예정) 금액' : k === 'etctech' ? '받은(받을) 금액' : '현금화 수령액';
   $('[data-topicrow]', root).style.display = life ? '' : 'none';
+  const cr = $('[data-clsrow]', root); if (cr) cr.style.display = usesCls($('[name=categoryId]', root).value) ? '' : 'none';
   // 모든 분류 공통: 구매처 → 세부사항 → 금액 (크림테크는 구매처가 KREAM으로 자동이라 숨김)
   const mr = $('[data-merrow]', root); mr.style.display = kr ? 'none' : '';
   $('[name=item]', root).placeholder = life ? '예: 점심 김치찌개' : kr ? '예: 나이키 운동화' : '예: A4용지 2묶음';
@@ -678,6 +712,13 @@ function bindExpenseForm(root) {
     else if (g.f.value === t) t = '';
     g.set(t); root._autoInd();
   });
+  /* 범주 (교회 청구) — 같은 걸 다시 누르면 해제 */
+  if ($('[data-clschips]', root)) chipPicker(root, '[data-clschips]', 'cls', 'cls', clsChips, async (t, g) => {
+    if (t === '__edit') { const rn = await editListDialog('cls'); if (rn && rn[g.f.value]) g.f.value = rn[g.f.value]; if (rn && !clsList().includes(g.f.value)) g.f.value = ''; return g.draw(); }
+    if (t === '__new') { const n = await askText('새 범주 이름', '예: 예배용품, 교육용품'); if (!n) return; t = n; const st = settings(); st.clsList = [...clsList()]; if (!st.clsList.includes(t)) st.clsList.push(t); await save(st); }
+    else if (g.f.value === t) t = '';
+    g.set(t);
+  });
   /* 결제 방법 */
   const mth = chipPicker(root, '[data-methodchips]', 'mth', 'method', methodChips, async (m, g) => {
     if (m === '__edit') { const rn = await editListDialog('method'); if (rn && rn[g.f.value]) g.f.value = rn[g.f.value]; if (!methods().includes(g.f.value)) g.f.value = '일반'; return g.draw(); }
@@ -746,7 +787,7 @@ function readExpenseForm(root, base = {}) {
   return Object.assign(base, {
     type: 'expense', id: base.id || uid(), date: v('date'), categoryId: v('categoryId'), payId: v('payId'),
     method: get(v('payId'))?.type === 'card' ? v('method') : '', merchantId: m ? m.id : keepGone ? base.merchantId : '', merchantName: m ? m.name : keepGone ? base.merchantName : mtext ? mtext : (kind === 'kream' ? 'KREAM' : ''),
-    topic: kind === 'life' ? v('topic') : '', industry: v('industry') || '',
+    topic: kind === 'life' ? v('topic') : '', industry: v('industry') || '', cls: usesCls(v('categoryId')) ? (v('cls') || '') : '',
     acqAmount: acq || 0, estAmount: acq ? typed : null,
     item: v('item').trim(), amount, memo: v('memo').trim(), cashout: numx(v('cashout')), extraCost: numx(v('extraCost')), soldDate: v('soldDate'), settleDate: v('settleDate'),
     ptRate: v('ptRate').trim(), ptBase: numx(v('ptBase')),
@@ -768,11 +809,11 @@ function techPreview(root) {
   const kind = get(v('categoryId'))?.kind; const card = get(v('payId'));
   $('[data-pt]', root).style.display = card?.type === 'card' ? '' : 'none';
   if (!TECH_KINDS.includes(kind)) return;
-  const amount = numx(v('amount')); const mer = get(v('merchantId')); const industry = mer?.industry || '기타';
+  const amount = numx(v('amount')); const mer = get(v('merchantId')); const industry = v('industry') || mer?.industry || '기타';   // 저장될 때와 같은 업종
   const editId = root.dataset.editId || '';
   const gift = kind === 'sangtech' || industry === GIFT_INDUSTRY;
   let rate, base = numx(v('ptBase')) || amount, pts, auto = v('ptRate').trim() === '';
-  if (auto) { pts = autoPoints(v('payId'), { amount, method: v('method') || '일반', industry, merchantId: mer?.id || '', gift, date: v('date') }, editId); rate = amount ? pts / amount * 100 : 0; base = amount; }
+  if (auto) { pts = autoPoints(v('payId'), { amount, method: v('method') || '일반', industry, merchantId: mer?.id || '', gift, inst: (num(v('inst')) || 1) > 1, date: v('date') }, editId); rate = amount ? pts / amount * 100 : 0; base = amount; }
   else { rate = parseFloat(v('ptRate')) || 0; pts = Math.floor(base * rate / 100); }
   const ev = editId ? (eventAllocByExpense().get(editId) || { received: 0, pending: 0 }) : null;
   const evAmt = ev ? ev.received + ev.pending : calcEventBonus(v('payId'), mer?.id || '', industry, amount).reduce((a, x) => a + x.amt, 0);
@@ -855,7 +896,8 @@ VIEWS.input = {
     S.entryCatBy = S.entryCatBy || {};
     const catId = [S.entryCatBy[M], S.entryCat, last.categoryId, M === 'expense' ? 'cat_life' : ''].find(inGrp) || cats().find(c => inGrp(c.id))?.id;
     const draft = draftLoad(M);
-    const base = { date: last.date || today(), categoryId: draft && inGrp(draft.f.categoryId) ? draft.f.categoryId : catId, payId: last.payId || cards()[0]?.id || 'cash', topic: draft?.f.topic || '' };
+    const base = { date: last.date && Date.now() - (last.at || 0) < 3 * 36e5 ? last.date : today(),   // 이어서 입력할 때만(3시간 안) 직전 날짜 유지
+      categoryId: draft && inGrp(draft.f.categoryId) ? draft.f.categoryId : catId, payId: last.payId || cards()[0]?.id || 'cash', topic: draft?.f.topic || '' };
     base.method = get(base.payId)?.defaultMethod || '일반';
     const recent = M !== 'income' ? [] : list('income').sort((a, b) => b.date.localeCompare(a.date)).slice(0, 12);
     const overdue = events().filter(ev => evCalc(ev).status === '확인 필요');
@@ -923,11 +965,11 @@ VIEWS.input = {
           const dup = list('expense').find(x => x.date === e.date && x.amount === e.amount && x.payId === e.payId && (x.merchantId || '') === (e.merchantId || ''));
           if (dup && !confirmBox(`같은 날짜·결제수단·구매처·금액의 지출이 이미 있어요.\n(${fmtDate(dup.date)} ${merchName(dup)} ${won(dup.amount)}${dup.item ? ' · ' + dup.item : ''})\n그래도 저장할까요?`)) return;
           await save(e); await rememberTechRate(e);
-          const prevLast = JSON.parse(localStorage.getItem('gg_lastentry') || '{}'); localStorage.setItem('gg_lastentry', JSON.stringify({ date: e.date, categoryId: e.categoryId, payId: get(e.categoryId)?.defaultPayId ? (localStorage.getItem('gg_ownpay') || prevLast.payId || e.payId) : e.payId })); S.entryCat = S.entryCatBy[S.entryMode] = e.categoryId;   // 분류 기본 결제수단은 '마지막 결제수단'으로 기억하지 않음
+          const prevLast = JSON.parse(localStorage.getItem('gg_lastentry') || '{}'); localStorage.setItem('gg_lastentry', JSON.stringify({ at: Date.now(), date: e.date, categoryId: e.categoryId, payId: get(e.categoryId)?.defaultPayId ? (localStorage.getItem('gg_ownpay') || prevLast.payId || e.payId) : e.payId })); S.entryCat = S.entryCatBy[S.entryMode] = e.categoryId;   // 분류 기본 결제수단은 '마지막 결제수단'으로 기억하지 않음
           const hit = eventHitMessage(e); toast(hit || `저장: ${catName(e.categoryId)} · ${merchName(e) !== '-' ? merchName(e) : (e.item || payName(e.payId))} ${won(e.amount)}`);
         } else {
           const i = readIncomeForm(form); await save(i);
-          localStorage.setItem('gg_lastentry', JSON.stringify({ ...JSON.parse(localStorage.getItem('gg_lastentry') || '{}'), date: i.date }));
+          localStorage.setItem('gg_lastentry', JSON.stringify({ ...JSON.parse(localStorage.getItem('gg_lastentry') || '{}'), at: Date.now(), date: i.date }));
           toast(`수입 저장: ${won(i.amount)}`);
         }
         draftClear(S.entryMode); render(); setTimeout(() => $('#entry [name=item], #entry [name=source]')?.focus(), 10);
@@ -993,7 +1035,7 @@ function editExpense(id) {
     mount: (box) => {
       bindAmount(box); $('#eform', box).dataset.editId = id; bindExpenseForm($('#eform', box));
       const mk = $('[data-mkrecur]', box); if (mk) mk.onclick = async () => {
-        const r = { id: uid(), type: 'recur', kind: 'expense', name: e.item || merchName(e), amount: e.amount, day: Number(e.date.slice(8)), holiday: 'none', from: addMonth(ym(e.date), 1), memo: '', active: true, categoryId: e.categoryId, payId: e.payId, method: e.method, industry: e.industry, topic: e.topic, merchantName: get(e.merchantId)?.name || e.merchantName || '', item: e.item };
+        const r = { id: uid(), type: 'recur', kind: 'expense', name: e.item || merchName(e), amount: e.amount, day: Number(e.date.slice(8)), holiday: 'none', from: addMonth(ym(e.date), 1), memo: '', active: true, categoryId: e.categoryId, payId: e.payId, method: e.method, industry: e.industry, topic: e.topic, cls: e.cls || '', merchantName: get(e.merchantId)?.name || e.merchantName || '', item: e.item };
         e.recurId = r.id; e.recurMonth = ym(e.date); await save(r); await save(e); closeModal(); toast(`정기 지출 "${r.name}" 등록 (매월 ${r.day}일)`); recurEditor(r);
       };
       $('[data-ok]', box).onclick = async () => {
@@ -1029,7 +1071,7 @@ function filteredExpenses() {
     if (f.rc === 'no' && rm.has(e.id)) return false;
     if (f.amin !== undefined && f.amin !== '' && Math.abs(e.amount) < num(f.amin)) return false;
     if (f.amax !== undefined && f.amax !== '' && Math.abs(e.amount) > num(f.amax)) return false;
-    if (q) { const qd = q.replace(/[,원\s]/g, ''); const hay = merchName(e) + ' ' + e.item + ' ' + e.memo + ' ' + (e.topic || '') + ' ' + catName(e.categoryId); if (!(hay.includes(q) || (/^\d+$/.test(qd) && String(Math.abs(e.amount)).includes(qd)))) return false; }
+    if (q) { const qd = q.replace(/[,원\s]/g, ''); const hay = merchName(e) + ' ' + e.item + ' ' + e.memo + ' ' + (e.topic || '') + ' ' + (e.cls || '') + ' ' + catName(e.categoryId); if (!(hay.includes(q) || (/^\d+$/.test(qd) && String(Math.abs(e.amount)).includes(qd)))) return false; }
     return true;
   }).sort((a, b) => f.sort === 'entry' ? (b.createdAt || 0) - (a.createdAt || 0) : 0);
 }
@@ -1091,6 +1133,9 @@ VIEWS.list = {
 /* ---------- 항목 편집: 이름 바꾸기·추가·삭제·순서 (바꾼 이름은 기존 기록에도 반영) ---------- */
 const MAIN_N = 9;   // 업종 중 바로 보이는 개수 (목록 위에서부터)
 const LIST_CFG = {
+  cls: { title: '교회 청구 범주', get: () => [...clsList()], set: (st, a) => st.clsList = a, locked: [], note: '교회 청구서의 범주 칸에 쓰여요. 입력 화면 단추가 이 순서대로 나와요.',
+    usage: (n) => list('expense').filter(e => e.cls === n).length,
+    rename: (o, n, ch) => list('expense').forEach(e => { if (e.cls === o) { e.cls = n; ch.add(e); } }) },
   topic: { title: '내 생활 주제', get: () => [...topics()], set: (st, a) => st.topics = a, locked: [], note: '입력 화면의 주제 단추가 이 순서 그대로 고정돼요.',
     usage: (n) => list('expense').filter(e => e.topic === n).length,
     rename: (o, n, ch) => list('expense').forEach(e => { if (e.topic === o) { e.topic = n; ch.add(e); } }) },
@@ -1172,10 +1217,11 @@ const recurWord = (r) => rKind(r) === 'income' ? { got: '받음', q: '들어왔�
 /* 정기 항목으로 실제 기록 만들기 */
 async function recordRecur(r, m, { date, amount, memo = '' } = {}) {
   const s = recurStatus(r, m); const d = date || (s.date <= today() ? s.date : today()); const a = amount ?? recurAmount(r);
+  const rid = `rec_${r.id}_${m}`;   // 항목+달로 정해진 id: 두 기기에서 같은 달을 각각 체크해도 한 건
   for (const k of list('recurskip').filter(x => x.recurId === r.id && x.month === m)) await remove(k.id);
-  if (rKind(r) === 'income') await save({ id: uid(), type: 'income', date: d, source: r.name, amount: a, memo, recurId: r.id, recurMonth: m });
+  if (rKind(r) === 'income') await save({ id: rid, type: 'income', date: d, source: r.name, amount: a, memo, recurId: r.id, recurMonth: m });
   else {
-    const e = { id: uid(), type: 'expense', date: d, categoryId: r.categoryId, payId: r.payId, method: get(r.payId)?.type === 'card' ? (r.method || '일반') : '', industry: r.industry || '', topic: r.topic || '', merchantId: '', merchantName: r.merchantName || '', item: r.item || r.name, amount: a, memo, recurId: r.id, recurMonth: m };
+    const e = { id: rid, type: 'expense', date: d, categoryId: r.categoryId, payId: r.payId, method: get(r.payId)?.type === 'card' ? (r.method || '일반') : '', industry: r.industry || '', topic: r.topic || '', cls: usesCls(r.categoryId) ? (r.cls || '') : '', merchantId: '', merchantName: r.merchantName || '', item: r.item || r.name, amount: a, memo, recurId: r.id, recurMonth: m };
     await ensureMerchant(e); await save(e);
   }
 }
@@ -1189,7 +1235,7 @@ function recurConfirmDialog(r, m) {
     onClose: () => res(false),
     mount: (box) => {
       $('[data-ok]', box).onclick = async () => { const a = numx($('[name=ra]', box).value); if (!a) return toast('금액을 입력하세요'); await recordRecur(r, m, { date: $('[name=rd]', box).value || s.date, amount: a, memo: $('[name=rm]', box).value.trim() }); toast(`${r.name} ${won(a)} 기록했어요`); res(true); closeModal(); };
-      $('[data-skip]', box).onclick = async () => { await save({ id: uid(), type: 'recurskip', recurId: r.id, month: m }); toast(`${monthLabel(m)} ${r.name}: 없음으로 처리`); res(true); closeModal(); };
+      $('[data-skip]', box).onclick = async () => { await save({ id: `skip_${r.id}_${m}`, type: 'recurskip', recurId: r.id, month: m }); toast(`${monthLabel(m)} ${r.name}: 없음으로 처리`); res(true); closeModal(); };
     }
   }));
 }
@@ -1212,15 +1258,16 @@ function recurEditor(r, { kind, from: tmpl } = {}) {
       <label class="f"><span>결제수단</span><select name="pay">${[...cards(), ...otherPays()].map(p => `<option value="${p.id}" ${p.id === d.payId ? 'selected' : ''}>${h(payName(p.id))}</option>`).join('')}</select></label>
       ${isCard ? `<label class="f"><span>결제 방법</span><select name="mth">${methods().map(m => `<option ${m === (d.method || '일반') ? 'selected' : ''}>${h(m)}</option>`).join('')}</select></label>
       <label class="f"><span>업종</span><select name="ind">${settings().industries.map(i => `<option ${i === (d.industry || '일반') ? 'selected' : ''}>${h(i)}</option>`).join('')}</select></label>` : ''}
-      ${get(d.categoryId)?.kind === 'life' ? `<label class="f"><span>주제</span><select name="tp"><option value="">-</option>${topics().map(t => `<option ${t === d.topic ? 'selected' : ''}>${h(t)}</option>`).join('')}</select></label>` : ''}</div>
+      ${get(d.categoryId)?.kind === 'life' ? `<label class="f"><span>주제</span><select name="tp"><option value="">-</option>${topics().map(t => `<option ${t === d.topic ? 'selected' : ''}>${h(t)}</option>`).join('')}</select></label>` : ''}
+      ${usesCls(d.categoryId) ? `<label class="f"><span>범주</span><select name="cls"><option value="">-</option>${clsList().map(t => `<option ${t === d.cls ? 'selected' : ''}>${h(t)}</option>`).join('')}</select></label>` : ''}</div>
       <div class="row" style="margin-top:8px"><label class="f grow"><span>구매처</span><input name="mer" value="${h(d.merchantName || '')}" placeholder="예: SKT"></label><label class="f grow"><span>세부사항</span><input name="it" value="${h(d.item || '')}" placeholder="비우면 이름으로"></label></div>` : ''}
     <label class="f" style="margin-top:8px"><span>메모</span><input name="m" value="${h(d.memo || '')}"></label>
-    <div class="hint">${ex ? '결제일이 지나면 입력 화면에 "결제됐나요?" 알림이 떠요. ☐ 결제됨을 체크하면 위 내용으로 지출이 기록돼요(카드 실적·청구에도 그대로 반영).' : '입금일이 지나면 입력 화면에 "들어왔나요?" 알림이 떠요.'} 금액은 지난번 금액이 미리 채워지고, 달라졌으면 그때 고치면 돼요.</div>`;
+    <div class="hint">${ex ? '결제일이 지나면 입력 화면의 [🔁 정기 항목] 줄에 "확인"으로 표시돼요. 펼쳐서 ☐ 결제됨을 체크하면 위 내용으로 지출이 기록돼요(카드 실적·청구에도 그대로 반영).' : '입금일이 지나면 입력 화면의 [🔁 정기 항목] 줄에 "확인"으로 표시돼요.'} 금액은 지난번 금액이 미리 채워지고, 달라졌으면 그때 고치면 돼요.</div>`;
   };
   const sync = () => {
     const v = (n) => $(`[name=${n}]`, box)?.value;
     d.name = (v('n') || '').trim(); d.amount = numx(v('a')); d.day = v('d') === 'last' ? 'last' : num(v('d')); d.holiday = v('hol'); d.from = v('f') || thisMonth(); d.memo = (v('m') || '').trim(); d.active = $('[data-act]', box).classList.contains('on');
-    if (d.kind === 'expense') { d.categoryId = v('cat') || d.categoryId; d.payId = v('pay') || d.payId; if (v('mth') !== undefined) d.method = v('mth'); if (v('ind') !== undefined) d.industry = v('ind'); if (v('tp') !== undefined) d.topic = v('tp'); d.merchantName = (v('mer') || '').trim(); d.item = (v('it') || '').trim(); }
+    if (d.kind === 'expense') { d.categoryId = v('cat') || d.categoryId; d.payId = v('pay') || d.payId; if (v('mth') !== undefined) d.method = v('mth'); if (v('ind') !== undefined) d.industry = v('ind'); if (v('tp') !== undefined) d.topic = v('tp'); if (v('cls') !== undefined) d.cls = v('cls'); d.merchantName = (v('mer') || '').trim(); d.item = (v('it') || '').trim(); }
   };
   const draw = () => {
     $('[data-body]', box).innerHTML = body(); bindAmount(box); koInputs(box);
@@ -1454,7 +1501,8 @@ async function billPageCanvases(b) {
     const full = await html2canvas(paper, { scale: K, backgroundColor: '#ffffff' });
     const top0 = paper.getBoundingClientRect().top, rel = (el) => { const r = el.getBoundingClientRect(); return { t: r.top - top0, b: r.bottom - top0 }; };
     const th = rel($('thead', paper)), thH = th.b - th.t, end = paper.getBoundingClientRect().height - M;
-    const cuts = [...$$('tbody tr', paper), ...[...paper.children].filter(el => el.tagName !== 'TABLE' && rel(el).t >= th.b)].map(el => rel(el).b).concat(end).sort((a, c) => a - c);
+    const main = $('table', paper), rel_b = rel(main).b;   // 내역표는 줄 단위로, 그 아래(소계표·합계·계좌)는 덩어리째로 나눔
+    const cuts = [...$$('tbody tr', main), ...[...paper.children].filter(el => el !== main && rel(el).t >= th.b)].map(el => rel(el).b).concat(end).sort((a, c) => a - c);
     const pages = []; let start = 0;
     while (start < end - 1) {
       const first = !pages.length, avail = first ? PH - M : PH - M - M - thH;   // 첫 장은 위 여백 포함해서 0부터
@@ -1466,7 +1514,8 @@ async function billPageCanvases(b) {
       const cv = document.createElement('canvas'); cv.width = PW * K; cv.height = PH * K;
       const g = cv.getContext('2d'); g.fillStyle = '#fff'; g.fillRect(0, 0, cv.width, cv.height);
       let y = 0;
-      if (n > 0) { y = M; g.drawImage(full, 0, th.t * K, PW * K, thH * K, 0, y * K, PW * K, thH * K); y += thH; }
+      if (n > 0) y = M;
+      if (n > 0 && a < rel_b - 2) { g.drawImage(full, 0, th.t * K, PW * K, thH * K, 0, y * K, PW * K, thH * K); y += thH; }
       g.drawImage(full, 0, a * K, PW * K, (c - a) * K, 0, y * K, PW * K, (c - a) * K);
       if (pages.length > 1) { g.fillStyle = '#667085'; g.font = `${Math.round(13.33 * K)}px sans-serif`; g.textAlign = 'center'; g.fillText(`${n + 1} / ${pages.length}`, PW * K / 2, (PH - M / 2) * K); }
       return cv;
@@ -1539,18 +1588,40 @@ async function printReceipts(rs, bill) {
 }
 function billPaperHTML(b, { doc = false } = {}) {
   const st = settings(); const c = get(b.categoryId); const rm = receiptMap();
-  const rows = b.expenseIds.map(get).filter(Boolean).sort((x, y) => x.date.localeCompare(y.date));
+  const useCls = usesCls(b.categoryId), CL = clsList();
+  const ci = (e) => { const k = CL.indexOf(e.cls || ''); return k < 0 ? (e.cls ? CL.length : CL.length + 1) : k; };   // 목록 순서, 목록에 없는 범주, 미분류 순
+  const rows = b.expenseIds.map(get).filter(Boolean).sort((x, y) => (useCls ? ci(x) - ci(y) || (x.cls || '').localeCompare(y.cls || '', 'ko') : 0) || x.date.localeCompare(y.date));
   const tot = billTotal(b), paid = billPaid(b);
+  /* 교회 청구: 범주별 소계를 먼저, 최종 청구 금액을 마지막에 */
+  const subs = []; if (useCls) rows.forEach(e => { const k = e.cls || '미분류'; let g = subs.find(x => x.k === k); if (!g) subs.push(g = { k, n: 0, v: 0 }); g.n++; g.v += billAmt(b, e.id); });
   return `<div class="paper${doc ? ' doc' : ''}"><h1>청 구 서</h1>
   <div class="meta"><div><b>받는 분</b> ${h(b.recipient || c?.recipient || c?.name || '')}</div><div><b>발행일</b> ${h(b.issued || '')}</div>
-  <div><b>청구 건명</b> ${h(b.title)}</div><div><b>대상 기간</b> ${rows.length ? fmtDate(rows[0].date) + ' ~ ' + fmtDate(rows[rows.length - 1].date) : '-'}</div>
+  <div><b>청구 건명</b> ${h(b.title)}</div><div><b>대상 기간</b> ${rows.length ? (() => { const ds = rows.map(e => e.date).sort(); return fmtDate(ds[0]) + ' ~ ' + fmtDate(ds.at(-1)); })() : '-'}</div>
   <div><b>청구인</b> ${h(st.ownerName)} ${h(st.ownerPhone)}</div></div>
-  <table>${doc ? '<colgroup><col style="width:5%"><col style="width:11%"><col style="width:19%"><col style="width:24%"><col style="width:20%"><col style="width:13%"><col style="width:8%"></colgroup>' : ''}<thead><tr><th>No</th><th>날짜</th><th>구매처</th><th>세부사항</th><th>메모</th><th class="n">금액</th><th>영수증</th></tr></thead><tbody>
-  ${rows.map((e, i) => `<tr><td>${i + 1}</td><td>${fmtDate(e.date)}</td><td>${h(merchName(e))}</td><td>${h(e.item)}</td><td>${h(e.memo)}</td><td class="n">${won(billAmt(b, e.id))}</td><td>${(rm.get(e.id) || []).length ? '첨부' : ''}</td></tr>`).join('')}
-  </tbody></table>
-  <div class="tot">합계 ${won(tot)}</div>
+  ${(() => {
+    const cls = usesCls(b.categoryId);
+    /* 구매처 칸: 가장 긴 이름에 맞춘 넓이(상한까지). 넘치면 띄어쓰기 자리에서 줄바꿈. 남는 자리는 구매내역 */
+    const bn = (e) => get(e.merchantId)?.billName || (b.merText || {})[e.id] || merchName(e);   // 청구서에 쓸 이름 (직접 줄을 나눈 것 우선)
+    const bnH = (e) => { const t = h(bn(e)).replace(/\n/g, '<br>'); return doc ? t : `<span class="brk" data-mertext="${e.id}" title="누르면 줄을 나눌 수 있어요">${t}</span>`; };
+    const em = (t) => [...String(t || '')].reduce((a, c) => a + (/[\u3131-\uD79D\u4E00-\u9FFF]/.test(c) ? 1 : /[A-Z]/.test(c) ? 0.68 : 0.56), 0);
+    const pct = (w) => (w * 13.33 + 16) / 704 * 100;   // 글자 폭(em) → 표 넓이 중 %
+    const merW = Math.round(Math.min(cls ? 21 : 28, Math.max(9, pct(Math.max(3, ...rows.flatMap(e => bn(e).split('\n').map(em)))))));
+    const amtW = Math.round(Math.max(9, pct(Math.max(2, ...rows.map(e => em(won(billAmt(b, e.id)))))) + 1));   // 금액 칸도 가장 긴 금액에 맞춤
+    const fixed = cls ? 13 + 11 + amtW + 8 : 12 + amtW;
+    const cols = cls
+      ? [['범주', 13, e => h(e.cls || '')], ['날짜', 11, e => fmtDate(e.date)], ['구매처', merW, bnH], ['구매내역', 100 - fixed - merW, e => h(e.item)], ['금액', amtW, e => won(billAmt(b, e.id)), 'n'], ['영수증', 8, e => (rm.get(e.id) || []).length ? '첨부' : '']]
+      : [['날짜', 12, e => fmtDate(e.date)], ['구매처', merW, bnH], ['구매내역', 100 - fixed - merW, e => h(e.item)], ['금액', amtW, e => won(billAmt(b, e.id)), 'n']];
+    return `<table class="billtbl"><colgroup>${cols.map(c => `<col style="width:${c[1]}%">`).join('')}</colgroup><thead><tr>${cols.map(c => `<th${c[3] ? ' class="n"' : ''}>${c[0]}</th>`).join('')}</tr></thead><tbody>
+  ${rows.map(e => `<tr>${cols.map(c => `<td${c[3] ? ' class="n"' : ''}>${c[2](e)}</td>`).join('')}</tr>`).join('')}
+  </tbody></table>`; })()}
+  ${useCls && subs.length ? (() => {   /* 범주별 소계: 위 표와 같은 넓이, 반으로 나눠 두 줄씩(왼쪽 위→아래, 이어서 오른쪽) · 최종 청구 금액은 맨 아래 한 줄 */
+    const half = Math.ceil(subs.length / 2), cell = (g) => g ? `<td>${h(g.k)}</td><td class="n">${g.n}건</td><td class="n">${won(g.v)}</td>` : '<td></td><td></td><td></td>';
+    const body = Array.from({ length: half }, (_, i) => `<tr>${cell(subs.at(i))}${cell(i + half < subs.length ? subs.at(i + half) : null)}</tr>`).join('');
+    const hd = '<th>범주별 소계</th><th class="n">건수</th><th class="n">금액</th>';
+    return `<table class="subtot"><colgroup><col style="width:22%"><col style="width:9%"><col style="width:19%"><col style="width:22%"><col style="width:9%"><col style="width:19%"></colgroup><thead><tr>${hd}${hd}</tr></thead><tbody>${body}</tbody><tfoot><tr><td colspan="4">최종 청구 금액</td><td class="n">${rows.length}건</td><td class="n">${won(tot)}</td></tr></tfoot></table>`;
+  })() : `<div class="tot">합계 ${won(tot)}</div>`}
   ${paid > 0 ? `<div style="text-align:right">받은 금액 ${won(paid)} · <b>남은 금액 ${won(tot - paid)}</b></div>` : ''}
-  ${b.memo ? `<p>${h(b.memo)}</p>` : ''}
+  ${b.memo ? `<p style="white-space:pre-line">${h(b.memo)}</p>` : ''}
   <div class="acct"><b>입금 계좌</b> ${h(st.bank)} ${h(st.account)} ${st.holder ? '(예금주 ' + h(st.holder) + ')' : ''}<div class="small sub" style="margin-top:4px">${h(st.billNote || '')}</div></div></div>`;
 }
 
@@ -1645,6 +1716,16 @@ function mountBillDetail(root, b) {
   loadScript('html2canvas.min.js').catch(() => { });
   $('[data-print]', root).onclick = () => doPrint(billPaperHTML(b, { doc: true }));
   $('[data-items]', root).onclick = () => billDialog(b.kind, { bill: b });
+  $$('[data-mertext]', root).forEach(x => x.onclick = () => {   // 청구서 구매처 이름: Enter로 직접 줄 나누기
+    const e = get(x.dataset.mertext), m = get(e.merchantId); const cur = m?.billName || (b.merText || {})[e.id] || merchName(e);
+    openModal(mhd('청구서에 쓸 구매처 이름') + `<div class="hint">줄을 나누고 싶은 곳에서 <b>Enter</b>를 치세요. 청구서에만 쓰이고 원래 이름은 그대로예요.${m ? ` 다음 청구서에서도 "${h(m.name)}"은(는) 이렇게 나와요.` : ''}</div><textarea name="bn" rows="3" style="width:100%">${h(cur)}</textarea><div class="mft"><button class="btn" data-reset style="margin-right:auto">원래 이름으로</button><button class="btn" data-close>취소</button><button class="btn pri" data-ok>저장</button></div>`, {
+      mount: (box) => {
+        const put = async (v) => { const t = v === merchName(e) ? '' : v; if (m) { m.billName = t; await save(m); } else { b.merText = { ...(b.merText || {}), [e.id]: t }; await save(b); } closeModal(); render(); };
+        $('[data-ok]', box).onclick = () => put($('[name=bn]', box).value.split('\n').map(l => l.trim()).filter(Boolean).join('\n'));
+        $('[data-reset]', box).onclick = () => put('');
+      }
+    });
+  });
   $('[data-gallery]', root).onclick = async () => {
     const rs = [...new Map(b.expenseIds.flatMap(id => receiptMap().get(id) || []).map(r => [r.id, r])).values()];
     const ink = localStorage.getItem('gg_ink') !== '0';
@@ -2200,10 +2281,10 @@ VIEWS.settings = {
     <div class="panel"><h2>구매처 <button class="btn sm" data-addmer>＋ 추가</button></h2><div class="tablewrap" style="max-height:40vh"><table><thead><tr><th>이름</th><th>업종</th><th></th></tr></thead><tbody>
       ${list('merchant').sort((a, b) => a.name.localeCompare(b.name, 'ko')).map(m => `<tr><td><input value="${h(m.name)}" data-mname="${m.id}"></td><td><select data-mind="${m.id}">${st.industries.map(i => `<option ${i === m.industry ? 'selected' : ''}>${h(i)}</option>`).join('')}</select></td><td><button class="btn sm danger" data-mdel="${m.id}">삭제</button></td></tr>`).join('')}
     </tbody></table></div></div>
-    ${[['topic', '내 생활 주제', topics()], ['industry', '업종', st.industries], ['method', '카드 결제 방법', methods()]].map(([k, t, arr]) => `<div class="panel"><h2>${t} <button class="btn sm pri" data-editlist="${k}">✎ 편집 (이름·추가·삭제·순서)</button></h2><div class="chips">${arr.map((x, i) => `<span class="chip" style="${k === 'industry' && i >= MAIN_N ? 'opacity:.6' : ''}">${h(x)}</span>`).join('')}</div>${k === 'industry' ? `<p class="small sub">흐린 항목은 입력 화면의 [기타] 안에 있어요.</p>` : ''}${k === 'topic' ? `<div style="text-align:right;margin-top:6px"><button class="btn sm" data-topicreset>추천 목록으로 되돌리기</button></div>` : ''}</div>`).join('')}
+    ${[['topic', '내 생활 주제', topics()], ['industry', '업종', st.industries], ['method', '카드 결제 방법', methods()], ['cls', '교회 청구 범주', clsList()]].map(([k, t, arr]) => `<div class="panel"><h2>${t} <button class="btn sm pri" data-editlist="${k}">✎ 편집 (이름·추가·삭제·순서)</button></h2><div class="chips">${arr.map((x, i) => `<span class="chip" style="${k === 'industry' && i >= MAIN_N ? 'opacity:.6' : ''}">${h(x)}</span>`).join('')}</div>${k === 'industry' ? `<p class="small sub">흐린 항목은 입력 화면의 [기타] 안에 있어요.</p>` : ''}${k === 'topic' ? `<div style="text-align:right;margin-top:6px"><button class="btn sm" data-topicreset>추천 목록으로 되돌리기</button></div>` : ''}</div>`).join('')}
     <div class="panel"><h2>정기 수입·지출 <button class="btn sm pri" data-recadd="income">＋ 정기 수입</button> <button class="btn sm pri" data-recadd="expense">＋ 정기 지출</button></h2>
       ${recurs().length ? `<table><thead><tr><th>종류</th><th>이름</th><th>날짜</th><th class="n">기본 금액</th><th>내용</th><th>상태</th><th></th></tr></thead><tbody>${recurs().map(r => `<tr><td>${rKind(r) === 'income' ? '💰 수입' : '🔁 지출'}</td><td>${h(r.name)}</td><td>매월 ${recurDayLabel(r)}</td><td class="n">${won(r.amount)}</td><td class="small">${rKind(r) === 'expense' ? h(catName(r.categoryId)) + ' · ' + h(payName(r.payId)) : ''}</td><td>${r.active === false ? '<span class="badge">멈춤</span>' : '<span class="badge good">사용 중</span>'}</td><td><button class="btn sm" data-recedit="${r.id}">수정</button></td></tr>`).join('')}</tbody></table>` : '<p class="small sub">등록된 정기 항목이 없어요.</p>'}
-      <p class="small sub">날짜가 지나면 입력 화면에 확인 알림이 떠요. 기록된 건은 내역에 "정기 · 12월분"처럼 어느 달 몫인지 표시돼요.</p></div>
+      <p class="small sub">날짜가 지나면 입력 화면의 [🔁 정기 항목] 줄에 확인할 건수로 표시돼요. 기록된 건은 내역에 "정기 · 12월분"처럼 어느 달 몫인지 표시돼요.</p></div>
     <div class="panel"><h2>기타 결제수단 <span class="small sub">(카드는 카드 탭에서 관리)</span></h2>
       ${list('paymethod').length ? `<ul class="listedit">${list('paymethod').map(pm => `<li><input value="${h(pm.name)}" data-pmname="${pm.id}" style="flex:1"><button class="btn sm danger" data-pmdel="${pm.id}">삭제</button></li>`).join('')}</ul>` : '<p class="small sub">현금·계좌이체 말고 추가한 결제수단이 없어요. 입력 화면의 결제수단 목록 맨 아래 [＋ 결제수단 추가]로 넣을 수 있어요.</p>'}</div>
 
@@ -2234,7 +2315,7 @@ VIEWS.settings = {
     $$('[data-cmth]', root).forEach(i => i.onchange = async () => { const c = get(i.dataset.cmth); c.defaultMethod = i.value; await save(c); toast('기본 결제 방법 저장'); });
     $$('[data-cdel]', root).forEach(b => b.onclick = async () => { const n = list('expense').filter(e => e.categoryId === b.dataset.cdel).length; if (n) return toast(`이 분류로 입력된 지출이 ${n}건 있어 삭제할 수 없어요. 이름을 바꾸거나 지출 분류를 먼저 바꾸세요.`); if (!confirmBox('분류를 삭제할까요?')) return; await remove(b.dataset.cdel); render(); });
     $('[data-addmer]', root).onclick = async () => { if (await newMerchantDialog()) render(); };
-    $$('[data-mname]', root).forEach(i => i.onchange = async () => { const m = get(i.dataset.mname); m.name = i.value.trim() || m.name; await save(m); toast('구매처 저장'); });
+    $$('[data-mname]', root).forEach(i => i.onchange = async () => { const m = get(i.dataset.mname); m.name = i.value.trim() || m.name; m.billName = ''; await save(m); toast('구매처 저장'); });
     $$('[data-mind]', root).forEach(i => i.onchange = async () => { const m = get(i.dataset.mind); m.industry = i.value; await save(m); toast('업종 변경'); });
     $$('[data-mdel]', root).forEach(b => b.onclick = async () => { if (!confirmBox('구매처를 삭제할까요? 이미 입력한 내역에는 이름이 그대로 남아요.')) return; await remove(b.dataset.mdel); render(); });
     $$('[data-editlist]', root).forEach(b => b.onclick = async () => { const r = await editListDialog(b.dataset.editlist); if (r) render(); });
@@ -2264,7 +2345,7 @@ function download(name, blob) { const a = document.createElement('a'); a.href = 
 function csv(rows) { return '﻿' + rows.map(r => r.map(v => { const s = String(v ?? ''); return /[",\n]/.test(s) ? '"' + s.replace(/"/g, '""') + '"' : s; }).join(',')).join('\r\n'); }
 function exportCSV(kind) {
   const d = today(); let rows;
-  if (kind === 'expense') { const bm = billMap(), rm = receiptMap(); rows = [['날짜', '분류', '주제', '결제수단', '결제방식', '구매처', '업종', '세부사항', '금액', '메모', '영수증', '청구서', '테크 받은 돈', '테크 수수료·비용', '판매일', '예상 카드 혜택']]; _benefitCache = null; expenses().slice().reverse().forEach(e => rows.push([e.date, catName(e.categoryId), e.topic || '', payName(e.payId), e.method, merchName(e), industryOf(e), e.item, e.amount, e.memo, (rm.get(e.id) || []).length ? '있음' : '없음', bm.get(e.id)?.title || '', e.cashout || '', e.extraCost || '', e.soldDate || '', benefitOf(e) || ''])); }
+  if (kind === 'expense') { const bm = billMap(), rm = receiptMap(); rows = [['날짜', '분류', '범주', '주제', '결제수단', '결제방식', '구매처', '업종', '세부사항', '금액', '메모', '영수증', '청구서', '테크 받은 돈', '테크 수수료·비용', '판매일', '예상 카드 혜택']]; _benefitCache = null; expenses().slice().reverse().forEach(e => rows.push([e.date, catName(e.categoryId), e.cls || '', e.topic || '', payName(e.payId), e.method, merchName(e), industryOf(e), e.item, e.amount, e.memo, (rm.get(e.id) || []).length ? '있음' : '없음', bm.get(e.id)?.title || '', e.cashout || '', e.extraCost || '', e.soldDate || '', benefitOf(e) || ''])); }
   if (kind === 'income') { rows = [['날짜', '내용', '금액', '메모']]; list('income').sort((a, b) => a.date.localeCompare(b.date)).forEach(i => rows.push([i.date, i.source, i.amount, i.memo])); }
   if (kind === 'bill') { rows = [['발행일', '건명', '종류', '분류', '받는 분', '건수', '청구액', '받은 금액', '남은 금액', '상태']]; bills().forEach(b => rows.push([b.issued, b.title, b.kind === 'topic' ? '주제별' : '월별', catName(b.categoryId), b.recipient, b.expenseIds.length, billTotal(b), billPaid(b), billTotal(b) - billPaid(b), billStatus(b)[0]])); }
   if (kind === 'event') { rows = [['이벤트', '시작', '끝', '방식', '기준 금액', '보상', '보상 형태', '지급 예정일', '예상 보상', '받은 금액', '상태']]; events().forEach(ev => { const c = evCalc(ev); rows.push([ev.name, ev.from, ev.to, ev.mode === 'cumulative' ? '누적' : '건당', ev.threshold, ev.reward, ev.rewardType, ev.payoutDate, c.expected, c.received, c.status]); }); }
@@ -2280,15 +2361,17 @@ async function importBackup(file) {
   if (!file) return;
   try {
     const j = JSON.parse(await file.text()); if (j.app !== 'jeongsan-gagyebu') throw new Error('이 앱의 백업 파일이 아니에요');
-    const n = await mergeItems(j.items || []);
+    const n = await mergeItems(j.items || []); await migrate(); markDirty();
     for (const [id, d] of Object.entries(j.blobs || {})) { if (!(await getBlob(id))) await putBlob(id, await (await fetch(d)).blob()); }
     toast(`불러오기 완료 (${n}개 항목 반영)`); render();
   } catch (e) { toast('불러오기 실패: ' + e.message); }
 }
 async function mergeItems(remote) {
+  const rs = remote.find(r => r.id === 'settings'), ls = settings(); let stCh = 0;
+  if (rs && ls) { stCh = mergeSettings(ls, rs) ? 1 : 0; await tx('items', 'readwrite', st => { S.items.set(ls.id, ls); st.put(ls); }); remote = remote.filter(r => r !== rs); }
   const upd = remote.filter(r => { const l = S.items.get(r.id); return !l || (r.updatedAt || 0) > (l.updatedAt || 0); });
-  if (upd.length) await tx('items', 'readwrite', st => upd.forEach(i => { S.items.set(i.id, i); st.put(i); }));
-  return upd.length;
+  if (upd.length) await tx('items', 'readwrite', st => upd.forEach(i => { const l = S.items.get(i.id); if (l) { Object.keys(l).forEach(k => delete l[k]); Object.assign(l, i); } S.items.set(i.id, l || i); st.put(i); }));   // 같은 객체를 고쳐서, 열려 있던 화면이 옛 내용을 도로 저장하지 않게
+  return upd.length + stCh;
 }
 
 /* =========================================================
@@ -2356,16 +2439,20 @@ async function runSync({ interactive = true } = {}) {
   let pulledTotal = 0;
   try {
     msg('동기화 중…');
-    let files, byName, dataFile;
+    let files, byName, dataFile, sent = false, sentVer = 0;
     for (let attempt = 0; attempt < 3; attempt++) {
-      files = await listRemote(); byName = new Map(files.map(f => [f.name, f])); dataFile = byName.get('data.json');
+      files = await listRemote(); byName = new Map(files.map(f => [f.name, f])); const dfs = files.filter(f => f.name === 'data.json').sort((a, b) => a.id < b.id ? -1 : 1); dataFile = dfs[0];
+      for (const x of dfs.slice(1)) pulledTotal += await mergeItems((await (await gfetch(`${API}/${x.id}?alt=media`)).json()).items || []);   // 두 기기가 동시에 처음 올려 파일이 둘이면 모두 합침
       if (dataFile) { const remote = await (await gfetch(`${API}/${dataFile.id}?alt=media`)).json(); pulledTotal += await mergeItems(remote.items || []); await migrate(); }
       if (dataFile) { const meta = await (await gfetch(`${API}/${dataFile.id}?fields=version`)).json(); if (meta.version !== dataFile.version) continue; }   // 그새 다른 기기가 올림 → 다시 합치기
+      sentVer = S.items.ver;
       const body = new Blob([JSON.stringify({ app: 'jeongsan-gagyebu', at: Date.now(), items: [...S.items.values()] })], { type: 'application/json' });
       if (dataFile) await gfetch(`${UP}/${dataFile.id}?uploadType=media`, { method: 'PATCH', body, headers: { 'Content-Type': 'application/json' } });
       else await uploadNew('data.json', body);
-      break;
+      for (const x of dfs.slice(1)) await gfetch(`${API}/${x.id}`, { method: 'DELETE' });
+      sent = true; break;
     }
+    if (!sent) throw new Error('다른 기기가 동시에 동기화 중이에요. 잠시 뒤 다시 시도해 주세요.');
     let up = 0, down = 0;
     for (const r of [...S.items.values()].filter(i => i.type === 'receipt')) {
       const rf = byName.get('r_' + r.id);
@@ -2374,7 +2461,7 @@ async function runSync({ interactive = true } = {}) {
       if (local && !rf) { await uploadNew('r_' + r.id, local); up++; }
       else if (!local && rf) { const b = await (await gfetch(`${API}/${rf.id}?alt=media`)).blob(); await putBlob(r.id, b); down++; }
     }
-    localStorage.setItem('gg_lastsync', Date.now()); localStorage.removeItem('gg_dirty'); localStorage.removeItem('gg_syncerr');
+    localStorage.setItem('gg_lastsync', Date.now()); if (S.items.ver === sentVer) localStorage.removeItem('gg_dirty'); localStorage.removeItem('gg_syncerr');
     S.needAuth = false;
     if (interactive) toast(`동기화 완료 · 받은 변경 ${pulledTotal}개${up || down ? ` · 영수증 ↑${up} ↓${down}` : ''}`);
     else if (pulledTotal || down) toast(`다른 기기 변경 ${pulledTotal}개를 받아왔어요`);

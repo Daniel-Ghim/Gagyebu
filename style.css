@@ -206,3 +206,18 @@ tr.sel td{background:var(--accent-soft)}
 .paper.doc .acct{font-size:10pt;margin-top:5mm;break-inside:avoid}
 .paper.doc .small,.paper.doc p,.paper.doc div{font-size:10pt}
 @media print{ #print-area .paper.doc{padding:0;border:none} }
+
+/* 교회 청구서: 범주별 소계 + 최종 청구 금액 */
+.paper table.subtot{width:100%;table-layout:fixed;margin:12px 0 0;border-collapse:collapse}
+.paper table.subtot th,.paper table.subtot td{padding:5px 8px;border-bottom:1px solid #c8ccd2}
+.paper table.subtot tfoot td{font-weight:700;border-top:2px solid #333;border-bottom:none;font-size:1.05em}
+.paper.doc table.subtot{width:100%;table-layout:fixed;margin-top:4mm;break-inside:avoid}
+.paper.doc table.subtot tfoot td{font-size:10pt}
+.paper table.billtbl{width:100%;table-layout:fixed}
+.paper table.billtbl td{white-space:normal;word-break:keep-all;overflow-wrap:anywhere}
+.paper table.subtot td:nth-child(4),.paper table.subtot th:nth-child(4){border-left:1px solid #c8ccd2;padding-left:10px}
+.paper table.subtot tfoot td:nth-child(1){border-left:none}
+.paper table.billtbl th{white-space:nowrap}
+/* 폰: 청구서 미리보기는 종이 폭을 유지하고 옆으로 밀어서 봄 (칸이 눌려 글자가 겹치지 않게) */
+@media screen and (max-width:760px){.paper:not(.doc){min-width:660px}}
+.paper .brk{cursor:pointer;border-bottom:1px dashed #b6bcc6}

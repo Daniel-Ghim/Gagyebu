@@ -7,8 +7,10 @@ self.addEventListener('activate', e => { e.waitUntil(caches.keys().then(ks => Pr
 self.addEventListener('fetch', e => {
   const u = new URL(e.request.url);
   if (e.request.method !== 'GET' || u.origin !== location.origin) return;
-  e.respondWith(
-    fetch(e.request, { cache: 'no-cache' }).then(r => { const cp = r.clone(); if (r.ok) caches.open(CACHE).then(c => c.put(u.search ? u.origin + u.pathname : e.request, cp)); return r; })
-      .catch(() => caches.match(e.request, { ignoreSearch: true }).then(r => r || caches.match('./index.html')))
-  );
+  const net = fetch(e.request, { cache: 'no-cache' });
+  e.waitUntil(net.then(r => { if (!r.ok) return; const cp = r.clone(); return caches.open(CACHE).then(c => c.put(u.search ? u.origin + u.pathname : e.request, cp)); }).catch(() => { }));
+  const saved = () => caches.match(e.request, { ignoreSearch: true });
+  // 인터넷이 아주 느리면 5초까지만 기다리고 저장된 파일로 실행 (새 파일은 뒤에서 계속 받아 다음에 적용)
+  const slow = new Promise(res => setTimeout(() => saved().then(r => r && res(r)), 5000));
+  e.respondWith(Promise.race([net, slow]).catch(() => saved().then(r => r || caches.match('./index.html'))));
 });
